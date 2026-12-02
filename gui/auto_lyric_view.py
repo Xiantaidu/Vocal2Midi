@@ -30,6 +30,7 @@ from gui.fluent_utils import t0_nstep_to_ts
 from gui.fluent_worker import WorkerThread, HYBRID_AVAILABLE
 from gui.i18n import tr
 from gui.log_terminal import LogTerminal
+from gui.auto_lyric_view_ui import build_auto_lyric_view
 from gui.option_tables import (
     DEFAULT_LYRIC_OUTPUT,
     EXPORT_FORMAT_CHOICES,
@@ -42,7 +43,8 @@ from gui.option_tables import (
     fill_combo,
 )
 from gui.settings_utils import default_output_dir
-from inference.device_utils import VISIBLE_RUNTIME_DEVICE_CHOICES, normalize_runtime_device
+from gui.pipeline_config_builder import build_pipeline_config, snapshot_base_values
+from inference.device_utils import VISIBLE_RUNTIME_DEVICE_CHOICES
 
 
 class AutoLyricInterface(ScrollArea):
@@ -51,247 +53,7 @@ class AutoLyricInterface(ScrollArea):
         self.global_settings = global_settings
         self.model_config = model_config
         self._tr_bindings: list = []
-        self.view = QWidget(self)
-        self.vBoxLayout = QVBoxLayout(self.view)
-
-        self.vBoxLayout.setContentsMargins(36, 20, 36, 36)
-        self.vBoxLayout.setSpacing(20)
-        self.view.setObjectName('view')
-        self.setObjectName('autoLyricInterface')
-
-        title = SubtitleLabel(self)
-        self._bind_tr(lambda: title.setText(tr("app_title")))
-        self.vBoxLayout.addWidget(title)
-
-        audio_card = CardWidget(self)
-        audio_layout = QVBoxLayout(audio_card)
-        header_layout = QHBoxLayout()
-
-        music_icon = IconWidget(FluentIcon.MUSIC, self)
-        music_icon.setFixedSize(16, 16)
-        header_layout.addWidget(music_icon)
-
-        title_label = BodyLabel(self)
-        title_label.setStyleSheet("font-weight: bold; font-size: 14px;")
-        self._bind_tr(lambda: title_label.setText(tr("upload_audio")))
-        header_layout.addWidget(title_label)
-        header_layout.addStretch(1)
-
-        btn_add = PushButton(tr("pick_files"), self, FluentIcon.FOLDER)
-        self._bind_tr(lambda: btn_add.setText(tr("pick_files")))
-        btn_add.clicked.connect(self.add_audio_files)
-        btn_clear = PushButton(tr("clear_files"), self, FluentIcon.DELETE)
-        self._bind_tr(lambda: btn_clear.setText(tr("clear_files")))
-        btn_clear.clicked.connect(self.clear_audio_files)
-        header_layout.addWidget(btn_add)
-        header_layout.addWidget(btn_clear)
-        audio_layout.addLayout(header_layout)
-
-        self.audio_list = AudioFileList(self)
-        self.audio_list.setMaximumHeight(40)
-        audio_layout.addWidget(self.audio_list, 1)  # stretch so batch mode can grow the list
-        self._audio_card_stretch = audio_layout
-        self.vBoxLayout.addWidget(audio_card)
-        self.setAcceptDrops(True)
-        self._is_running = False
-        self.audio_list.filesAdded.connect(lambda n: self.log_msg(tr("files_added", n=n)))
-        self.audio_list.filesChanged.connect(self._update_batch_mode)
-        self.audio_list.settingsRequested.connect(self._open_file_settings)
-        if self.global_settings is not None:
-            if hasattr(self.global_settings, "enable_batch_mode"):
-                self.audio_list.set_batch_mode(self.global_settings.enable_batch_mode())
-            if hasattr(self.global_settings, "batchModeChanged"):
-                self.global_settings.batchModeChanged.connect(self._on_batch_mode_setting_changed)
-        self._audio_card = audio_card
-        self._combo_card = None  # set after cards are built
-        self._output_card = None
-
-        self.lyric_card = CardWidget(self)
-        lyric_layout = QVBoxLayout(self.lyric_card)
-        self.lyric_title = BodyLabel(self)
-        self.lyric_title.setStyleSheet("font-weight: bold; font-size: 14px;")
-        self._bind_tr(lambda: self.lyric_title.setText(tr("ref_lyrics")))
-        lyric_layout.addWidget(self.lyric_title)
-
-        self.lyrics_edit = TextEdit(self)
-        self.lyrics_edit.setPlaceholderText(tr("ref_lyrics_hint"))
-        self._bind_tr(lambda: self.lyrics_edit.setPlaceholderText(tr("ref_lyrics_hint")))
-        self.lyrics_edit.setMaximumHeight(80)
-        self.lyrics_edit.setAcceptDrops(False)  # let drops fall through to the file list
-        lyric_layout.addWidget(self.lyrics_edit)
-        self.vBoxLayout.addWidget(self.lyric_card)
-
-        combo_card = CardWidget(self)
-        combo_layout = QVBoxLayout(combo_card)
-
-        combo_row1 = QHBoxLayout()
-        self.slicing_combo = ComboBox(self)
-        fill_combo(self.slicing_combo, SLICE_METHOD_CHOICES)
-        self._bind_tr(lambda: fill_combo(self.slicing_combo, SLICE_METHOD_CHOICES, keep_value=True))
-        self._add_flow_pair(combo_row1, "slicing_method", self.slicing_combo)
-        combo_row1.addSpacing(28)
-        self.lang_combo = ComboBox(self)
-        self._refresh_lang_combo(keep_value=False)
-        self._bind_tr(lambda: self._refresh_lang_combo(keep_value=True))
-        self.lang_combo.currentIndexChanged.connect(self._on_language_changed)
-        self._add_flow_pair(combo_row1, "target_lang", self.lang_combo)
-        combo_row1.addSpacing(28)
-        self.lyric_output_label = BodyLabel(self)
-        self.lyric_output_combo = ComboBox(self)
-        self.lyric_output_combo.currentIndexChanged.connect(self.save_lyric_output_preference)
-        self._add_flow_pair(combo_row1, "lyric_output_format", self.lyric_output_combo, label=self.lyric_output_label)
-        combo_row1.addSpacing(28)
-        self.device_combo = ComboBox(self)
-        self.device_combo.addItems(list(VISIBLE_RUNTIME_DEVICE_CHOICES))
-        self.device_combo.currentTextChanged.connect(self.apply_device_batch_defaults)
-        self._add_flow_pair(combo_row1, "device", self.device_combo)
-        combo_row1.addStretch(1)
-        combo_layout.addLayout(combo_row1)
-
-        combo_row2 = QHBoxLayout()
-        self.cb_match_lyrics = SwitchButton("On", self)
-        self.cb_match_lyrics.setOffText("Off")
-        self.cb_match_lyrics.setChecked(self.global_settings.settings.value("enable_lyrics_match", False, type=bool))
-        self.cb_match_lyrics.checkedChanged.connect(self.on_match_lyrics_changed)
-        self._add_flow_pair(combo_row2, "match_lyrics", self.cb_match_lyrics)
-        combo_row2.addSpacing(28)
-        self.cb_output_lyrics = SwitchButton("On", self)
-        self.cb_output_lyrics.setOffText("Off")
-        self.cb_output_lyrics.setChecked(self.global_settings.settings.value("output_lyrics", True, type=bool))
-        self.cb_output_lyrics.checkedChanged.connect(self.on_output_lyrics_changed)
-        self._add_flow_pair(combo_row2, "output_lyrics", self.cb_output_lyrics)
-        combo_row2.addSpacing(28)
-        self.export_format_combo = ComboBox(self)
-        fill_combo(self.export_format_combo, EXPORT_FORMAT_CHOICES)
-        self.export_format_combo.setCurrentIndex(max(0, self.export_format_combo.findData(self._initial_export_format_value())))
-        self.export_format_combo.currentIndexChanged.connect(self.on_export_format_changed)
-        self._add_flow_pair(combo_row2, "export_format", self.export_format_combo)
-        combo_row2.addSpacing(28)
-        self.pitch_curve_label = BodyLabel(self)
-        self.cb_pitch_curve = SwitchButton("On", self)
-        self.cb_pitch_curve.setOffText("Off")
-        self.cb_pitch_curve.setChecked(self.global_settings.settings.value("output_pitch_curve", True, type=bool))
-        self.cb_pitch_curve.checkedChanged.connect(lambda v: self.global_settings.settings.setValue("output_pitch_curve", v))
-        self._add_flow_pair(combo_row2, "pitch_curve", self.cb_pitch_curve, label=self.pitch_curve_label)
-
-        combo_row2.addStretch(1)
-        combo_layout.addLayout(combo_row2)
-
-        game_first_row = QHBoxLayout()
-        self.game_first_label = BodyLabel(self)
-        self.cb_game_first = SwitchButton("On", self)
-        self.cb_game_first.setOffText("Off")
-        self.cb_game_first.setChecked(
-            self.global_settings.settings.value("game_first", False, type=bool)
-        )
-        self.cb_game_first.checkedChanged.connect(self.on_game_first_changed)
-        self.game_first_label.setToolTip(tr("game_first_hint"))
-        self._bind_tr(lambda: self.cb_game_first.setToolTip(tr("game_first_hint")))
-        self._add_flow_pair(game_first_row, "game_first", self.cb_game_first, label=self.game_first_label)
-        game_first_row.addStretch(1)
-        combo_layout.addLayout(game_first_row)
-
-        self.vBoxLayout.addWidget(combo_card)
-        self._combo_card = combo_card
-
-        output_card = CardWidget(self)
-        output_layout = QVBoxLayout(output_card)
-        output_title = BodyLabel(self)
-        output_title.setStyleSheet("font-weight: bold; font-size: 14px;")
-        self._bind_tr(lambda: output_title.setText(tr("output_settings")))
-        output_layout.addWidget(output_title)
-
-        opts_layout = QHBoxLayout()
-        self.tempo_spin = BpmSpinBox(self)
-        self.tempo_spin.setRange(10, 300)
-        self.tempo_spin.setValue(120)
-        self._bind_tr(lambda: self.tempo_spin.setToolTip(tr("tempo_bpm_tooltip")))
-        self.tempo_spin.bpmDetectStarted.connect(self._on_bpm_detect_started)
-        self.tempo_spin.bpmDetected.connect(self._on_bpm_detected)
-        self.tempo_spin.bpmDetectFailed.connect(self._on_bpm_detect_failed)
-        self._add_flow_pair(opts_layout, "tempo_bpm", self.tempo_spin)
-        opts_layout.addSpacing(28)
-        self.quantize_combo = ComboBox(self)
-        fill_combo(self.quantize_combo, QUANT_STEP_CHOICES)
-        self._bind_tr(lambda: fill_combo(self.quantize_combo, QUANT_STEP_CHOICES, keep_value=True))
-        initial_step = self._initial_quantization_step()
-        self.quantize_combo.setCurrentIndex(max(0, self.quantize_combo.findData(initial_step)))
-        self.quantize_combo.currentIndexChanged.connect(self.on_quantization_step_changed)
-        self._add_flow_pair(opts_layout, "quant_step", self.quantize_combo)
-        opts_layout.addSpacing(28)
-        self.quantize_mode_combo = ComboBox(self)
-        fill_combo(self.quantize_mode_combo, QUANT_MODE_CHOICES)
-        self._bind_tr(lambda: fill_combo(self.quantize_mode_combo, QUANT_MODE_CHOICES, keep_value=True))
-        initial_mode = self._initial_quantization_mode()
-        self.quantize_mode_combo.setCurrentIndex(max(0, self.quantize_mode_combo.findData(initial_mode)))
-        self.quantize_mode_combo.currentIndexChanged.connect(self.on_quantization_mode_changed)
-        self._add_flow_pair(opts_layout, "quant_mode", self.quantize_mode_combo)
-        opts_layout.addSpacing(28)
-        self.simplicity_slider = QSlider(Qt.Horizontal, self)
-        self.simplicity_slider.setRange(0, len(QUANT_SIMPLICITY_LEVELS) - 1)
-        self.simplicity_slider.setPageStep(1)
-        self.simplicity_slider.setTickPosition(QSlider.TicksBelow)
-        self.simplicity_slider.setTickInterval(1)
-        initial_simplicity = self._initial_quant_simplicity()
-        self.simplicity_slider.setValue(QUANT_SIMPLICITY_LEVELS.index(initial_simplicity))
-        self.simplicity_value_label = BodyLabel(self)
-        self.simplicity_value_label.setText(f"{initial_simplicity:.1f}")
-        self.simplicity_slider.valueChanged.connect(self.on_quant_simplicity_changed)
-        self._bind_tr(lambda: self.simplicity_slider.setToolTip(tr("quant_simplicity_hint")))
-        self._add_flow_pair(opts_layout, "quant_simplicity", self.simplicity_slider)
-        opts_layout.addWidget(self.simplicity_value_label)
-        self._update_simplicity_enabled()
-        opts_layout.addStretch(1)
-        output_layout.addLayout(opts_layout)
-
-        save_layout = QHBoxLayout()
-        save_dir_label = BodyLabel(self)
-        self._bind_tr(lambda: save_dir_label.setText(tr("save_dir")))
-        save_layout.addWidget(save_dir_label)
-        self.save_dir_edit = LineEdit(self)
-        self.save_dir_edit.setText(
-            self.global_settings.settings.value("save_dir", str(default_output_dir(self.global_settings.project_root)))
-        )
-        self.save_dir_edit.textChanged.connect(lambda t: self.global_settings.settings.setValue("save_dir", t))
-        save_layout.addWidget(self.save_dir_edit, 1)
-        btn_browse_save = PushButton(tr("browse"), self, FluentIcon.FOLDER)
-        self._bind_tr(lambda: btn_browse_save.setText(tr("browse")))
-        btn_browse_save.clicked.connect(lambda: self.browse_dir(self.save_dir_edit))
-        save_layout.addWidget(btn_browse_save)
-        output_layout.addLayout(save_layout)
-        self.vBoxLayout.addWidget(output_card)
-        self._output_card = output_card
-
-        # selection changes drive batch mode; the retranslate refresh runs
-        # after __init__ finishes (batch refresh is invoked there too)
-        self.audio_list.itemSelectionChanged.connect(self._update_batch_mode)
-
-        action_layout = QHBoxLayout()
-        self.btn_run = PrimaryPushButton(tr("run"), self, FluentIcon.PLAY)
-        self._bind_tr(lambda: self.btn_run.setText(tr("run")))
-        self.btn_run.clicked.connect(self.run_pipeline)
-        self.btn_stop = PushButton(tr("stop"), self, FluentIcon.PAUSE)
-        self._bind_tr(lambda: self.btn_stop.setText(tr("stop")))
-        self.btn_stop.setEnabled(False)
-        self.btn_stop.clicked.connect(self.stop_pipeline)
-        self.progress_ring = IndeterminateProgressRing(self)
-        self.progress_ring.setFixedSize(28, 28)
-        self.progress_ring.setVisible(False)
-        self.run_status_label = BodyLabel("", self)
-        action_layout.addWidget(self.btn_run, 1)
-        action_layout.addWidget(self.btn_stop, 1)
-        action_layout.addWidget(self.progress_ring)
-        action_layout.addWidget(self.run_status_label)
-        self.vBoxLayout.addLayout(action_layout)
-
-        self.log_edit = LogTerminal(self)
-        self.vBoxLayout.addWidget(self.log_edit)
-
-        self.vBoxLayout.addStretch(1)
-        self.setWidget(self.view)
-        self.setWidgetResizable(True)
-        self.enableTransparentBackground()
-
+        build_auto_lyric_view(self)
         self.worker = None
         self._last_device = None
         self.update_lyrics_visibility()
@@ -633,44 +395,7 @@ class AutoLyricInterface(ScrollArea):
             self.run_status_label.setText("")
 
     def _current_base_values(self) -> dict:
-        """Snapshot every parameter the main UI currently controls.
-
-        All entries are backend values; the per-file dialog round-trips them
-        without any display-text conversion.
-        """
-        batch = hasattr(self, "audio_list") and self.audio_list.count() > 1
-        return {
-            "slicing_method": self.slicing_combo.currentData(),
-            "language": self.lang_combo.currentData() or "zh",
-            "lyric_output": self.lyric_output_combo.currentData() or "hanzi",
-            "device": self.device_combo.currentText(),
-            "match_lyrics": False if batch else self.cb_match_lyrics.isChecked(),
-            "original_lyrics": "" if batch else self.lyrics_edit.toPlainText().strip(),
-            "export_format": self.get_export_format(),
-            "output_lyrics": self.cb_output_lyrics.isChecked(),
-            "pitch_curve": self.cb_pitch_curve.isChecked(),
-            "game_first": self.cb_game_first.isChecked(),
-            "tempo": self.tempo_spin.value(),
-            "quantization_step": self.quantize_combo.currentData(),
-            "quantization_mode": self.quantize_mode_combo.currentData(),
-            "quant_simplicity": self._initial_quant_simplicity(),
-            "batch_size": self.global_settings.batch_size(),
-            "asr_batch_size": self.global_settings.asr_batch_size(),
-            "output_dir": self.save_dir_edit.text(),
-            "chinese_asr_engine": self._chinese_asr_engine(),
-            "japanese_asr_engine": self._japanese_asr_engine(),
-            "alignment_engine": self.model_config.alignment_engine(),
-            "japanese_g2p_engine": self._japanese_g2p_engine(),
-            "devices": VISIBLE_RUNTIME_DEVICE_CHOICES,
-            "slice_min_sec": self.global_settings.slice_min_sec(),
-            "slice_max_sec": self.global_settings.slice_max_sec(),
-            "output_formats_extra": self.global_settings.extra_output_formats(),
-            "pitch_format": self.global_settings.pitch_format(),
-            "round_pitch": self.global_settings.round_pitch(),
-            "seg_threshold": self.global_settings.seg_threshold(),
-            "seg_radius": self.global_settings.seg_radius(),
-            "est_threshold": self.global_settings.est_threshold(),
-        }
+        return snapshot_base_values(self)
 
     def _open_file_settings(self, filename: str):
         from gui.file_settings_dialog import FileSettingsDialog
@@ -685,64 +410,7 @@ class AutoLyricInterface(ScrollArea):
             self.log_msg(f"{filename}: {tr('file_settings')} {tr('apply')}")
 
     def _build_file_config(self, filename: str, base: dict, ts_list: list, overrides: dict | None) -> PipelineConfig:
-        """Build a PipelineConfig for one file, applying its saved overrides."""
-        values = dict(base)
-        if overrides:
-            values.update(overrides)
-        export_format = values["export_format"]
-        output_formats = [export_format, *values["output_formats_extra"]]
-        save_dir = values["output_dir"]
-        if not os.path.exists(save_dir):
-            try:
-                os.makedirs(save_dir)
-                self.log_msg(tr("info_dir_created", dir=save_dir))
-            except Exception as e:
-                self._show_error(tr("err_dir_create"), str(e))
-                raise ValueError(f"cannot create save dir: {save_dir}") from e
-        elif not os.path.isdir(save_dir):
-            self._show_error(tr("err_cannot_start"), tr("err_dir_not_dir"))
-            raise ValueError(f"save path is not a directory: {save_dir}")
-
-        return PipelineConfig(
-            audio_path="",  # set per-file in worker
-            output_filename="",  # set per-file in worker
-            output_dir=pathlib.Path(save_dir),
-            game_model_dir=self.model_config.model_path("game_model"),
-            hfa_model_dir=self.model_config.model_path("hfa_model"),
-            asr_model_path=self.model_config.model_path("asr_model"),
-            device=normalize_runtime_device(values["device"]),
-            language=values["language"],
-            ts=ts_list,
-            lyric_output_mode=values["lyric_output"],
-            original_lyrics=values["original_lyrics"] if values["match_lyrics"] else "",
-            output_formats=output_formats,
-            output_lyrics=values["output_lyrics"],
-            game_first=values["game_first"],
-            output_pitch_curve=values["pitch_curve"] if export_format in {"ustx", "vsqx", "svp"} else False,
-            slicing_method=values["slicing_method"],
-            slice_min_sec=values["slice_min_sec"],
-            slice_max_sec=values["slice_max_sec"],
-            tempo=float(values["tempo"]),
-            quantization_step=values["quantization_step"],
-            quantization_mode=values["quantization_mode"],
-            quant_simplicity=float(values["quant_simplicity"]),
-            pitch_format=values["pitch_format"],
-            round_pitch=values["round_pitch"],
-            seg_threshold=values["seg_threshold"],
-            seg_radius=values["seg_radius"],
-            est_threshold=values["est_threshold"],
-            batch_size=int(values["batch_size"]),
-            asr_batch_size=int(values["asr_batch_size"]),
-            rmvpe_model_path=self.model_config.model_path("rmvpe_model"),
-            phoneme_asr_model_path=self.model_config.model_path("phoneme_asr_model"),
-            pinyin_asr_model_path=self.model_config.model_path("pinyin_asr_model"),
-            chinese_asr_engine=values.get("chinese_asr_engine", "qwen"),
-            japanese_asr_engine=values.get("japanese_asr_engine", "romaji"),
-            alignment_engine=values.get("alignment_engine", "hfa"),
-            japanese_g2p_engine=values.get("japanese_g2p_engine", "kashi-g2p-onnx"),
-            kashi_g2p_model_path=self.model_config.model_path("kashi_g2p_model"),
-            tifa_model_path=self.model_config.model_path("tifa_model"),
-        )
+        return build_pipeline_config(self, filename, base, ts_list, overrides)
 
     def run_pipeline(self):
         if not HYBRID_AVAILABLE:

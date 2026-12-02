@@ -1,9 +1,9 @@
 import pathlib
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
-import librosa
 
 from application.config import (
     DEFAULT_SLICE_MAX_SEC,
@@ -23,13 +23,11 @@ from inference.quant.quantization import quantize_notes, should_apply_quantizati
 
 from inference.API.lfa_api import create_lyric_matcher, _normalize_lyric_output_mode
 from inference.API.game_api import (
-    _run_game_inference_batch,
     extract_chunk_notes,
-    extract_vowel_boundaries,
+    extract_pitches_and_align,
     load_game_model,
     release_game_models,
 )
-from inference.game.alignment_utils import align_notes_to_words
 from inference.API.rmvpe_api import RmvpeTranscriber
 from inference.API.ustx_api import save_ustx
 from inference.API.vsqx_api import save_vsqx
@@ -277,78 +275,33 @@ def _slice_chunks(
 
 
 def _store_chunk_audio(chunks, sr, storage_dir: pathlib.Path, cancel_checker=None) -> None:
-    """Append every chunk waveform to storage_dir/chunk_000.wav.
+    from inference.pipeline.chunk_storage import store_chunk_audio
 
-    The chunks are contiguous back-to-back in one mono float32 file (the same
-    layout read_chunk_audio expects), so the whole song costs one small file.
-    """
-    import soundfile as sf
-
-    storage_dir.mkdir(parents=True, exist_ok=True)
-    payload = np.concatenate(
-        [np.ascontiguousarray(chunk["waveform"]).reshape(-1) for chunk in chunks]
-    ) if chunks else np.zeros(0, dtype=np.float32)
-    if cancel_checker and cancel_checker():
-        raise InterruptedError("Task was cancelled")
-    sf.write(storage_dir / "chunk_000.wav", payload, sr, subtype="FLOAT", format="WAV")
+    store_chunk_audio(chunks, sr, storage_dir, cancel_checker=cancel_checker)
 
 
 def chunk_sample_count(chunk) -> int:
-    """Sample count of one chunk, from its layout or from its waveform."""
-    stored = chunk.get("num_samples")
-    if stored is not None:
-        return int(stored)
-    waveform = chunk.get("waveform")
-    if waveform is None:
-        raise ValueError("chunk carries neither audio nor a stored sample count")
-    return int(len(waveform))
+    from inference.pipeline.chunk_storage import sample_count
+
+    return sample_count(chunk)
 
 
 def strip_chunk_audio(chunks) -> None:
-    """Keep the chunk layout (offset and sample count) and drop the audio.
+    from inference.pipeline.chunk_storage import strip_chunk_audio as strip_audio
 
-    Batch mode keeps only the layout in memory and re-reads a song through
-    :func:`read_chunk_audio` while a stage works on it.
-    """
-    for chunk in chunks or []:
-        waveform = chunk.get("waveform")
-        if waveform is None:
-            continue
-        chunk["num_samples"] = int(len(waveform))
-        chunk["waveform"] = None
+    strip_audio(chunks)
 
 
 def read_chunk_audio(chunks, sr, storage_dir):
-    """Rebuild the chunk list from storage_dir with read-only waveform views.
+    from inference.pipeline.chunk_storage import read_chunk_audio as restore_audio
 
-    Each chunk keeps the dict the slicer produced (offset, channel layout) and
-    swaps in a strided view over one shared float32 buffer, so N songs on disk
-    cost one array each in memory instead of a whole decoded waveform. A layout
-    from :func:`strip_chunk_audio` carries the sample counts, so the audio does
-    not have to stay resident between stages.
-    """
-    import soundfile as sf
-
-    storage_dir = pathlib.Path(storage_dir)
-    if not chunks:
-        return []
-    buffer = sf.read(str(storage_dir / "chunk_000.wav"), dtype="float32")[0]
-    rebuilt = []
-    position = 0
-    for chunk in chunks:
-        count = chunk_sample_count(chunk)
-        view = buffer[position:position + count]
-        restored = dict(chunk)
-        restored["waveform"] = view
-        position += count
-        rebuilt.append(restored)
-    return rebuilt
+    return restore_audio(chunks, sr, storage_dir)
 
 
 def release_chunk_audio(chunks) -> None:
-    """Drop chunk waveforms and the RMVPE curves attached to them."""
-    for chunk in chunks or []:
-        chunk["waveform"] = None
+    from inference.pipeline.chunk_storage import release_chunk_audio as release_audio
+
+    release_audio(chunks)
 
 
 def _run_game_stage(
@@ -419,109 +372,58 @@ def _run_legacy_game_stage(
     est_threshold,
     cancel_checker,
 ):
-    """Run GAME with the aligned word durations as constraints."""
-    aligned_chunks = []
-    for chunk_index, chunk in enumerate(chunks):
-        if cancel_checker and cancel_checker():
-            raise InterruptedError("GAME task cancelled")
-        stem = f"chunk_{chunk_index}"
-        prediction = (outcome.pred_dict or {}).get(stem) if outcome is not None else None
-        if prediction is None or not prediction[2]:
-            continue
-        word_durations, word_vuvs, lyrics = extract_vowel_boundaries(
-            prediction[2], (outcome.chars_dict or {}).get(stem, []), language=ctx.fa_language
-        )
-        if word_durations:
-            aligned_chunks.append(
-                {
-                    "chunk_index": chunk_index,
-                    "chunk": chunk,
-                    "word_durations": word_durations,
-                    "word_vuvs": word_vuvs,
-                    "lyrics": lyrics,
-                }
-            )
-
+    """Run the legacy lyric-constrained GAME strategy through its public API."""
     model = load_game_model(game_model_dir, device=ctx.device)
-    all_notes = []
-    processed_chunks = set()
+    return _run_legacy_game_with_model(
+        chunks,
+        sr,
+        ctx,
+        outcome,
+        model,
+        ts=ts,
+        batch_size=batch_size,
+        seg_threshold=seg_threshold,
+        seg_radius=seg_radius,
+        est_threshold=est_threshold,
+        cancel_checker=cancel_checker,
+        release_memory=free_memory,
+    )
+
+
+def _run_legacy_game_with_model(
+    chunks,
+    sr,
+    ctx: _PipelineContext,
+    outcome,
+    model,
+    *,
+    ts,
+    batch_size,
+    seg_threshold,
+    seg_radius,
+    est_threshold,
+    cancel_checker,
+    release_memory: Callable[[], None],
+):
+    """Run lyric-constrained GAME while the caller owns the model lifetime."""
     try:
-        batch_infos = []
-        for item in aligned_chunks:
-            chunk = item["chunk"]
-            batch_infos.append(
-                {
-                    **item,
-                    "waveform": chunk["waveform"],
-                    "waveform_duration": len(chunk["waveform"]) / sr,
-                    "offset": chunk["offset"],
-                    "known_durations": np.asarray(item["word_durations"], dtype=np.float32),
-                }
-            )
-
-        for start in range(0, len(batch_infos), batch_size):
-            if cancel_checker and cancel_checker():
-                raise InterruptedError("GAME task cancelled")
-            batch = batch_infos[start : start + batch_size]
-            results = _run_game_inference_batch(
-                game_model=model,
-                waveforms_np=[item["waveform"] for item in batch],
-                waveform_durations_np=[item["waveform_duration"] for item in batch],
-                known_durations_np=[item["known_durations"] for item in batch],
-                seg_threshold=seg_threshold,
-                seg_radius=seg_radius,
-                est_threshold=est_threshold,
-                ts=ts,
-                language=ctx.fa_language,
-            )
-            for result, item in zip(results, batch):
-                durations, presence, scores = result
-                valid = durations > 0
-                note_durations = durations[valid].tolist()
-                if not note_durations:
-                    continue
-                note_sequence = [
-                    librosa.midi_to_note(float(pitch), unicode=False, cents=True) if voiced else "rest"
-                    for pitch, voiced in zip(scores[valid], presence[valid])
-                ]
-                aligned_sequence, aligned_durations, slurs = align_notes_to_words(
-                    item["word_durations"],
-                    item["word_vuvs"],
-                    note_sequence,
-                    note_durations,
-                    apply_word_uv=True,
-                    assign_by_onset=False,
-                )
-                lyric_index = 0
-                pending_lyric = ""
-                onset = item["offset"]
-                for note_text, duration, slur in zip(aligned_sequence, aligned_durations, slurs):
-                    if slur == 0:
-                        lyric = item["lyrics"][lyric_index] if lyric_index < len(item["lyrics"]) else ""
-                        voiced_word = (
-                            lyric_index < len(item["word_vuvs"])
-                            and item["word_vuvs"][lyric_index] == 1
-                        )
-                        pending_lyric = lyric if voiced_word else ""
-                        lyric_index += 1
-                    if note_text != "rest":
-                        pitch = librosa.note_to_midi(note_text, round_midi=False)
-                        lyric = pending_lyric or "-"
-                        pending_lyric = ""
-                        can_merge = (
-                            all_notes
-                            and abs(all_notes[-1].offset - onset) < 0.01
-                            and abs(all_notes[-1].pitch - pitch) < 0.1
-                            and lyric == "-"
-                        )
-                        if can_merge:
-                            all_notes[-1].offset += duration
-                        else:
-                            all_notes.append(NoteInfo(onset, onset + duration, pitch, lyric))
-                    onset += duration
-                processed_chunks.add(item["chunk_index"])
-
-        fallback = [chunk for index, chunk in enumerate(chunks) if index not in processed_chunks]
+        all_notes, processed_chunks = extract_pitches_and_align(
+            chunks,
+            sr,
+            outcome.pred_dict if outcome is not None else {},
+            outcome.chars_dict if outcome is not None else {},
+            model,
+            ts,
+            seg_threshold,
+            seg_radius,
+            est_threshold,
+            batch_size,
+            cancel_checker=cancel_checker,
+            language=ctx.fa_language,
+        )
+        fallback = [
+            chunk for index, chunk in enumerate(chunks) if index not in processed_chunks
+        ]
         if fallback:
             if outcome is not None and outcome.aligned:
                 logger.warning(
@@ -542,7 +444,7 @@ def _run_legacy_game_stage(
             )
             all_notes.extend(note for chunk_notes in fallback_notes for note in chunk_notes)
     finally:
-        free_memory()
+        release_memory()
     return all_notes
 
 

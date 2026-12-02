@@ -221,8 +221,9 @@ def test_game_first_disabled_uses_lyric_constrained_game(monkeypatch, tmp_path):
     assert calls[-1] == ("export", legacy_notes)
 
 
-def test_legacy_game_stage_uses_alignment_durations(monkeypatch):
+def test_game_api_legacy_strategy_uses_alignment_durations(monkeypatch):
     from inference.io.note_io import NoteInfo
+    from inference.API import game_api
 
     chunk = {"offset": 0.0, "waveform": np.zeros(22050, dtype=np.float32)}
     outcome = types.SimpleNamespace(
@@ -230,10 +231,8 @@ def test_legacy_game_stage_uses_alignment_durations(monkeypatch):
         chars_dict={"chunk_0": ["la"]},
         aligned=True,
     )
-    game_model = object()
-    monkeypatch.setattr(pipeline, "load_game_model", lambda *args, **kwargs: game_model)
     monkeypatch.setattr(
-        pipeline,
+        game_api,
         "extract_vowel_boundaries",
         lambda *args, **kwargs: ([0.5], [1], ["la"]),
     )
@@ -243,30 +242,30 @@ def test_legacy_game_stage_uses_alignment_durations(monkeypatch):
         inference_calls.append(kwargs)
         return [(np.array([0.5]), np.array([True]), np.array([60.0]))]
 
-    monkeypatch.setattr(pipeline, "_run_game_inference_batch", infer)
+    monkeypatch.setattr(game_api, "_run_game_inference_batch", infer)
     monkeypatch.setattr(
-        pipeline,
+        game_api,
         "align_notes_to_words",
         lambda *args, **kwargs: (["C4"], [0.5], [0]),
     )
-    monkeypatch.setattr(pipeline, "free_memory", lambda: None)
-
-    notes = pipeline._run_legacy_game_stage(
+    notes, processed_chunks = game_api.extract_pitches_and_align(
         [chunk],
         44100,
-        types.SimpleNamespace(device="cpu", fa_language="zh"),
-        outcome,
+        outcome.pred_dict,
+        outcome.chars_dict,
+        object(),
         ts=[0.0],
-        game_model_dir="game",
         batch_size=1,
         seg_threshold=0.2,
         seg_radius=0.02,
         est_threshold=0.2,
         cancel_checker=None,
+        language="zh",
     )
 
     assert inference_calls[0]["known_durations_np"][0].tolist() == [0.5]
     assert notes == [NoteInfo(0.0, 0.5, 60.0, "la")]
+    assert processed_chunks == {0}
 
 
 def test_pitch_curve_runs_for_singing_project_exports(monkeypatch, tmp_path):

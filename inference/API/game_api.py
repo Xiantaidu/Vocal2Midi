@@ -3,6 +3,7 @@ import pathlib
 import sys
 import traceback
 
+import librosa
 import numpy as np
 
 ROOT_DIR = pathlib.Path(__file__).parent.parent
@@ -10,6 +11,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from inference.io.note_io import NoteInfo, pad_1d_arrays
+from inference.game.alignment_utils import align_notes_to_words
 from inference.game.onnx_runtime import GameOnnxModel
 import logging
 
@@ -418,6 +420,141 @@ def extract_chunk_notes(
                 current_onset += n_dur
 
     return chunk_notes
+
+
+def extract_pitches_and_align(
+    chunks,
+    sr,
+    pred_dict,
+    chars_dict,
+    game_model,
+    ts,
+    seg_threshold,
+    seg_radius,
+    est_threshold,
+    batch_size=4,
+    cancel_checker=None,
+    language=None,
+):
+    """Run the legacy lyric-duration-constrained GAME note extraction.
+
+    The return value is a flat note list and the chunk indexes for which GAME
+    produced a usable lyric-constrained result. Callers can run the ordinary
+    pitch-only extraction for the remaining chunks.
+    """
+    logger.info("[Hybrid Pipeline] Extracting lyric-constrained pitches with GAME ONNX...")
+    sustain_lyric = "-"
+    batch_infos = []
+    processed_chunk_indices = set()
+
+    for chunk_index, chunk in enumerate(chunks):
+        if cancel_checker and cancel_checker():
+            raise InterruptedError("GAME task cancelled")
+        stem = f"chunk_{chunk_index}"
+        prediction = (pred_dict or {}).get(stem)
+        if prediction is None or not prediction[2]:
+            logger.warning("[Warning] %s: missing or empty alignment; skipping lyric-constrained extraction.", stem)
+            continue
+
+        word_durations, word_vuvs, lyrics = extract_vowel_boundaries(
+            prediction[2], (chars_dict or {}).get(stem, []), language=language
+        )
+        if not word_durations:
+            logger.warning("[Warning] %s: no usable word durations; skipping lyric-constrained extraction.", stem)
+            continue
+
+        batch_infos.append(
+            {
+                "chunk_idx": chunk_index,
+                "waveform": chunk["waveform"],
+                "waveform_duration": len(chunk["waveform"]) / sr,
+                "word_durations": word_durations,
+                "known_durations": np.asarray(word_durations, dtype=np.float32),
+                "offset": chunk["offset"],
+                "word_vuvs": word_vuvs,
+                "lyrics": lyrics,
+            }
+        )
+
+    notes: list[NoteInfo] = []
+    for start in range(0, len(batch_infos), batch_size):
+        if cancel_checker and cancel_checker():
+            raise InterruptedError("GAME task cancelled")
+        batch = batch_infos[start : start + batch_size]
+        try:
+            batch_results = _run_game_inference_batch(
+                game_model=game_model,
+                waveforms_np=[item["waveform"] for item in batch],
+                waveform_durations_np=[item["waveform_duration"] for item in batch],
+                known_durations_np=[item["known_durations"] for item in batch],
+                seg_threshold=seg_threshold,
+                seg_radius=seg_radius,
+                est_threshold=est_threshold,
+                ts=ts,
+                language=language,
+            )
+        except Exception:
+            logger.error("Error during lyric-constrained GAME ONNX inference batch:", exc_info=True)
+            raise
+
+        for result, item in zip(batch_results, batch):
+            durations, presence, scores = result
+            valid = durations > 0
+            note_durations = durations[valid].tolist()
+            if not note_durations:
+                logger.warning("[Warning] GAME returned no note durations for chunk at %.2fs; skipping.", item["offset"])
+                continue
+
+            note_sequence = [
+                librosa.midi_to_note(float(pitch), unicode=False, cents=True) if voiced else "rest"
+                for pitch, voiced in zip(scores[valid], presence[valid])
+            ]
+            aligned_sequence, aligned_durations, slurs = align_notes_to_words(
+                item["word_durations"],
+                item["word_vuvs"],
+                note_sequence,
+                note_durations,
+                apply_word_uv=True,
+                assign_by_onset=False,
+            )
+
+            lyric_index = 0
+            current_onset = item["offset"]
+            pending_lyric = ""
+            for note_text, duration, slur in zip(aligned_sequence, aligned_durations, slurs):
+                if slur == 0:
+                    if lyric_index < len(item["lyrics"]):
+                        lyric = item["lyrics"][lyric_index]
+                        pending_lyric = lyric if item["word_vuvs"][lyric_index] == 1 else ""
+                    else:
+                        pending_lyric = ""
+                    lyric_index += 1
+
+                if note_text != "rest":
+                    pitch = librosa.note_to_midi(note_text, round_midi=False)
+                    lyric = pending_lyric or sustain_lyric
+                    pending_lyric = ""
+                    can_merge = (
+                        notes
+                        and abs(notes[-1].offset - current_onset) < 0.01
+                        and abs(notes[-1].pitch - pitch) < 0.1
+                        and lyric == sustain_lyric
+                    )
+                    if can_merge:
+                        notes[-1].offset += duration
+                    else:
+                        notes.append(
+                            NoteInfo(
+                                onset=current_onset,
+                                offset=current_onset + duration,
+                                pitch=pitch,
+                                lyric=lyric,
+                            )
+                        )
+                current_onset += duration
+            processed_chunk_indices.add(item["chunk_idx"])
+
+    return notes, processed_chunk_indices
 
 
 def extract_pitches_only(

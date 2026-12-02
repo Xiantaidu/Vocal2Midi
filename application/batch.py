@@ -178,6 +178,17 @@ class BatchRunner:
             self._cleanup()
             self._close_asr_session()
 
+    def _job_services(self):
+        from application.batch_jobs import BatchJobServices
+
+        return BatchJobServices(
+            log=self._log,
+            cancel_checker=self._cancel_checker,
+            asr_session=self._asr_session,
+            text_dir=self._text_dir,
+            matcher_cache=self._matcher_cache,
+        )
+
     def _close_asr_session(self) -> None:
         """Stop the ASR worker once; later calls are no-ops."""
         session, self._asr_session = self._asr_session, None
@@ -301,74 +312,9 @@ class BatchRunner:
             self._close_asr_session()
 
     def _run_asr_for(self, item: BatchItem) -> None:
-        from inference.pipeline import auto_lyric_hybrid as pipeline
-        from inference.pipeline import lyric_alignment
+        from application.batch_jobs import run_asr_for
 
-        cfg = item.config
-        item.chunks = pipeline.read_chunk_audio(item.base_chunks, 44100, item.storage_dir)
-        try:
-            temp_dir = self._text_dir(item)
-            temp_dir.mkdir(parents=True, exist_ok=True)
-            ctx = pipeline._prepare_context(
-                cfg.audio_path, cfg.output_filename, cfg.output_dir, cfg.output_formats,
-                cfg.language, cfg.chinese_asr_engine, cfg.lyric_output_mode,
-                cfg.tempo, cfg.batch_size, cfg.asr_batch_size,
-                cfg.slice_min_sec, cfg.slice_max_sec, cfg.device,
-            )
-            matcher = pipeline.prepare_lyric_matcher(cfg, cache=self._matcher_cache)
-            self._log(f"[{item.name}] {STAGE_LABELS[STAGE_ASR]}")
-
-            engine, ja_wants_romaji, phoneme_asr_path = lyric_alignment._select_phoneme_engine(
-                ctx.language, ctx.lyric_output_mode, ctx.use_pinyin_asr,
-                cfg.japanese_asr_engine, cfg.phoneme_asr_model_path, cfg.pinyin_asr_model_path,
-            )
-            if engine == "romaji":
-                chars_dict, chunk_logs = lyric_alignment.run_romaji_asr(
-                    item.chunks, 44100, temp_dir, matcher,
-                    asr_model_path=phoneme_asr_path or cfg.phoneme_asr_model_path,
-                    device=ctx.device,
-                    language=ctx.language,
-                    lyric_output_mode=ctx.lyric_output_mode,
-                    asr_batch_size=cfg.asr_batch_size,
-                    cancel_checker=self._cancel_checker,
-                )
-            elif engine == "pinyin":
-                chars_dict, chunk_logs = lyric_alignment.run_pinyin_asr(
-                    item.chunks, 44100, temp_dir, matcher,
-                    asr_model_path=phoneme_asr_path or cfg.pinyin_asr_model_path,
-                    device=ctx.device,
-                    language=ctx.language,
-                    lyric_output_mode=ctx.lyric_output_mode,
-                    asr_batch_size=cfg.asr_batch_size,
-                    cancel_checker=self._cancel_checker,
-                )
-            else:
-                if ctx.language == "ja" and ctx.lyric_output_mode in {"romaji", "kana"} and ja_wants_romaji:
-                    self._log(
-                        f"[{item.name}] mora ASR model missing; falling back to text ASR + Japanese G2P."
-                    )
-                chars_dict, chunk_logs = lyric_alignment.run_qwen_asr_and_fa(
-                    item.chunks, 44100, temp_dir, matcher,
-                    asr_model_path=cfg.asr_model_path,
-                    device=ctx.device,
-                    asr_batch_size=cfg.asr_batch_size,
-                    language=ctx.language,
-                    lyric_output_mode=ctx.lyric_output_mode,
-                    cancel_checker=self._cancel_checker,
-                    asr_session=self._asr_session,
-                    japanese_g2p_engine=cfg.japanese_g2p_engine,
-                    kashi_g2p_model_path=cfg.kashi_g2p_model_path,
-                )
-            if not chars_dict:
-                self._log(f"[{item.name}] no usable ASR text; falling back to pitch-only notes.")
-            item.asr = lyric_alignment._AlignmentOutcome(
-                chars_dict=chars_dict, pred_dict={}, chunk_logs=chunk_logs, aligned=False
-            )
-        finally:
-            # A failed song must not pin its decoded audio for the rest of the
-            # batch (the same reason the other stages release here).
-            pipeline.release_chunk_audio(item.chunks)
-            item.chunks = None
+        run_asr_for(item, self._job_services())
 
     # -- alignment --------------------------------------------------------
     def _run_alignment(self) -> None:
@@ -388,52 +334,9 @@ class BatchRunner:
             self._release(release_tifa_models, release_hfa_models)
 
     def _run_alignment_for(self, item: BatchItem) -> None:
-        from inference.pipeline import auto_lyric_hybrid as pipeline
-        from inference.pipeline import lyric_alignment
+        from application.batch_jobs import run_alignment_for
 
-        cfg = item.config
-        if item.asr is None or not item.asr.chars_dict:
-            return
-        item.chunks = pipeline.read_chunk_audio(item.base_chunks, 44100, item.storage_dir)
-        ctx = pipeline._prepare_context(
-            cfg.audio_path, cfg.output_filename, cfg.output_dir, cfg.output_formats,
-            cfg.language, cfg.chinese_asr_engine, cfg.lyric_output_mode,
-            cfg.tempo, cfg.batch_size, cfg.asr_batch_size,
-            cfg.slice_min_sec, cfg.slice_max_sec, cfg.device,
-        )
-        matcher = pipeline.prepare_lyric_matcher(cfg, cache=self._matcher_cache)
-        self._log(f"[{item.name}] {STAGE_LABELS[STAGE_ALIGNMENT]}")
-
-        try:
-            outcome = lyric_alignment._run_lyric_alignment(
-                item.chunks, 44100, ctx, matcher,
-                asr_model_path=cfg.asr_model_path,
-                hfa_model_dir=cfg.hfa_model_dir,
-                tifa_model_path=cfg.tifa_model_path,
-                alignment_engine=cfg.alignment_engine,
-                phoneme_asr_model_path=cfg.phoneme_asr_model_path,
-                pinyin_asr_model_path=cfg.pinyin_asr_model_path,
-                japanese_asr_engine=cfg.japanese_asr_engine,
-                japanese_g2p_engine=cfg.japanese_g2p_engine,
-                kashi_g2p_model_path=cfg.kashi_g2p_model_path,
-                asr_batch_size=cfg.asr_batch_size,
-                asr_session=self._asr_session,
-                cancel_checker=self._cancel_checker,
-                # Reuse the ASR stage: it already left the chunk wavs and .lab
-                # files in this directory, so alignment must not transcribe
-                # the song a second time.
-                text_dir=self._text_dir(item),
-                asr_result=(item.asr.chars_dict, item.asr.chunk_logs),
-            )
-        finally:
-            pipeline.release_chunk_audio(item.chunks)
-            item.chunks = None
-        item.outcome = lyric_alignment._AlignmentOutcome(
-            chars_dict=outcome.chars_dict or item.asr.chars_dict,
-            pred_dict=outcome.pred_dict,
-            chunk_logs=outcome.chunk_logs or item.asr.chunk_logs,
-            aligned=outcome.aligned,
-        )
+        run_alignment_for(item, self._job_services())
 
     # -- GAME -------------------------------------------------------------
     def _run_game(self) -> None:
@@ -485,36 +388,14 @@ class BatchRunner:
             self._release(release_game_models)
 
     def _run_game_for(self, item: BatchItem, pipeline_stage_game) -> None:
-        from inference.pipeline import auto_lyric_hybrid as pipeline
+        from application.batch_jobs import run_game_for
 
-        item.chunks = pipeline.read_chunk_audio(item.base_chunks, 44100, item.storage_dir)
-        self._log(f"[{item.name}] {STAGE_LABELS[STAGE_GAME]}")
-        try:
-            item.chunk_notes = pipeline_stage_game(
-                item.config,
-                item.chunks,
-                cancel_checker=self._cancel_checker,
-            )
-        finally:
-            pipeline.release_chunk_audio(item.chunks)
-            item.chunks = None
+        run_game_for(item, self._job_services())
 
     def _run_legacy_game_for(self, item: BatchItem, pipeline_stage_legacy_game) -> None:
-        from inference.pipeline import auto_lyric_hybrid as pipeline
+        from application.batch_jobs import run_legacy_game_for
 
-        item.chunks = pipeline.read_chunk_audio(item.base_chunks, 44100, item.storage_dir)
-        self._log(f"[{item.name}] {STAGE_LABELS[STAGE_LEGACY_GAME]}")
-        outcome = item.outcome if item.outcome is not None else item.asr
-        try:
-            item.chunk_notes = pipeline_stage_legacy_game(
-                item.config,
-                item.chunks,
-                outcome,
-                cancel_checker=self._cancel_checker,
-            )
-        finally:
-            pipeline.release_chunk_audio(item.chunks)
-            item.chunks = None
+        run_legacy_game_for(item, self._job_services())
 
     # -- export -----------------------------------------------------------
     def _run_export(self) -> None:
@@ -531,18 +412,9 @@ class BatchRunner:
         self._release()
 
     def _run_export_for(self, item: BatchItem, pipeline_stage_export) -> None:
-        self._log(f"[{item.name}] {STAGE_LABELS[STAGE_EXPORT]}")
-        # Without an alignment the ASR logs still belong in the match log.
-        outcome = item.outcome if item.outcome is not None else item.asr
-        pipeline_stage_export(
-            item.config,
-            item.base_chunks or [],
-            item.chunk_notes or [],
-            outcome,
-            rmvpe_result=item.rmvpe_result,
-            storage_dir=item.storage_dir,
-            cancel_checker=self._cancel_checker,
-        )
+        from application.batch_jobs import run_export_for
+
+        run_export_for(item, self._job_services())
 
     # -- teardown ---------------------------------------------------------
     def _cleanup(self) -> None:
