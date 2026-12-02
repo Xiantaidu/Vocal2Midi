@@ -105,6 +105,7 @@ use is not loaded and its model path is not required.
 | `--quant-step {0,480,240,120,60,30}` | Grid in MIDI ticks: `0` off, `480` 1/4 note, `240` 1/8, `120` 1/16, `60` 1/32, `30` 1/64. Default `0` (off). |
 | `--quant-mode {smart,simple}` | `smart` = rhythmic alignment engine, `simple` = plain grid snap. Default `smart`. |
 | `--quant-simplicity FLOAT` | Smart-mode simplicity (higher = more forgiving). Default `0.0`, the same conservative value the GUI uses. |
+| `--game-first` / `--no-game-first` | Run GAME note extraction independently before mapping aligned lyrics. Default `--no-game-first` keeps lyric-constrained note extraction. |
 | `--tempo FLOAT` | Tempo in BPM used for quantization and MIDI export. Default `120`. |
 
 ## Output formats

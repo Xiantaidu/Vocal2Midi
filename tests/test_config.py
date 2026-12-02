@@ -37,6 +37,7 @@ class TestPipelineConfig:
         assert cfg.slice_min_sec == DEFAULT_SLICE_MIN_SEC
         assert cfg.slice_max_sec == DEFAULT_SLICE_MAX_SEC
         assert cfg.output_lyrics is True
+        assert cfg.game_first is False
         assert cfg.cancel_checker is None
 
     def test_default_output_formats(self, base_kwargs):
@@ -58,6 +59,11 @@ class TestPipelineConfig:
         assert result["tempo"] == 120.0
         assert result["slice_min_sec"] == DEFAULT_SLICE_MIN_SEC
         assert result["slice_max_sec"] == DEFAULT_SLICE_MAX_SEC
+        assert result["game_first"] is False
+
+    def test_to_kwargs_preserves_game_first_setting(self, base_kwargs):
+        cfg = PipelineConfig(**base_kwargs, game_first=True)
+        assert cfg.to_kwargs()["game_first"] is True
 
     def test_mutable_default_is_safe(self, base_kwargs):
         cfg1 = PipelineConfig(**base_kwargs)

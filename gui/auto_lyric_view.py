@@ -1,7 +1,7 @@
 import os
 import pathlib
 
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QSlider
 from PySide6.QtCore import Qt
 
 from gui.fluent_compat import (
@@ -35,6 +35,7 @@ from gui.option_tables import (
     EXPORT_FORMAT_CHOICES,
     LYRIC_OUTPUT_BY_LANGUAGE,
     QUANT_MODE_CHOICES,
+    QUANT_SIMPLICITY_LEVELS,
     QUANT_STEP_CHOICES,
     SLICE_METHOD_CHOICES,
     TARGET_LANGUAGE_CHOICES,
@@ -172,8 +173,23 @@ class AutoLyricInterface(ScrollArea):
         self.cb_pitch_curve.setChecked(self.global_settings.settings.value("output_pitch_curve", True, type=bool))
         self.cb_pitch_curve.checkedChanged.connect(lambda v: self.global_settings.settings.setValue("output_pitch_curve", v))
         self._add_flow_pair(combo_row2, "pitch_curve", self.cb_pitch_curve, label=self.pitch_curve_label)
+
         combo_row2.addStretch(1)
         combo_layout.addLayout(combo_row2)
+
+        game_first_row = QHBoxLayout()
+        self.game_first_label = BodyLabel(self)
+        self.cb_game_first = SwitchButton("On", self)
+        self.cb_game_first.setOffText("Off")
+        self.cb_game_first.setChecked(
+            self.global_settings.settings.value("game_first", False, type=bool)
+        )
+        self.cb_game_first.checkedChanged.connect(self.on_game_first_changed)
+        self.game_first_label.setToolTip(tr("game_first_hint"))
+        self._bind_tr(lambda: self.cb_game_first.setToolTip(tr("game_first_hint")))
+        self._add_flow_pair(game_first_row, "game_first", self.cb_game_first, label=self.game_first_label)
+        game_first_row.addStretch(1)
+        combo_layout.addLayout(game_first_row)
 
         self.vBoxLayout.addWidget(combo_card)
         self._combo_card = combo_card
@@ -210,6 +226,21 @@ class AutoLyricInterface(ScrollArea):
         self.quantize_mode_combo.setCurrentIndex(max(0, self.quantize_mode_combo.findData(initial_mode)))
         self.quantize_mode_combo.currentIndexChanged.connect(self.on_quantization_mode_changed)
         self._add_flow_pair(opts_layout, "quant_mode", self.quantize_mode_combo)
+        opts_layout.addSpacing(28)
+        self.simplicity_slider = QSlider(Qt.Horizontal, self)
+        self.simplicity_slider.setRange(0, len(QUANT_SIMPLICITY_LEVELS) - 1)
+        self.simplicity_slider.setPageStep(1)
+        self.simplicity_slider.setTickPosition(QSlider.TicksBelow)
+        self.simplicity_slider.setTickInterval(1)
+        initial_simplicity = self._initial_quant_simplicity()
+        self.simplicity_slider.setValue(QUANT_SIMPLICITY_LEVELS.index(initial_simplicity))
+        self.simplicity_value_label = BodyLabel(self)
+        self.simplicity_value_label.setText(f"{initial_simplicity:.1f}")
+        self.simplicity_slider.valueChanged.connect(self.on_quant_simplicity_changed)
+        self._bind_tr(lambda: self.simplicity_slider.setToolTip(tr("quant_simplicity_hint")))
+        self._add_flow_pair(opts_layout, "quant_simplicity", self.simplicity_slider)
+        opts_layout.addWidget(self.simplicity_value_label)
+        self._update_simplicity_enabled()
         opts_layout.addStretch(1)
         output_layout.addLayout(opts_layout)
 
@@ -354,6 +385,12 @@ class AutoLyricInterface(ScrollArea):
     def on_progress(self, current: int, total: int, filename: str):
         self.run_status_label.setText(tr("processing", i=current, n=total, f=filename))
 
+    def on_stage_progress(self, stage: str, done: int, total: int, filename: str):
+        """Stages sweep the queue, so the header tracks stage progress."""
+        self.run_status_label.setText(
+            tr("stage_status", s=tr(f"stage_{stage}"), i=done, n=total)
+        )
+
     def apply_device_batch_defaults(self, device: str):
         # Apply conservative batch defaults only when the device actually
         # changes; never wipe a value the user persisted in global settings.
@@ -448,6 +485,9 @@ class AutoLyricInterface(ScrollArea):
         self.global_settings.settings.setValue("enable_lyrics_match", enabled)
         self.update_lyrics_visibility()
 
+    def on_game_first_changed(self, enabled: bool):
+        self.global_settings.settings.setValue("game_first", enabled)
+
     def get_export_format(self) -> str:
         return self.export_format_combo.currentData() or "mid"
 
@@ -475,6 +515,31 @@ class AutoLyricInterface(ScrollArea):
         if self.global_settings is not None:
             mode = self.quantize_mode_combo.currentData() or "smart"
             self.global_settings.settings.setValue("quantization_mode", mode)
+        self._update_simplicity_enabled()
+
+    def _initial_quant_simplicity(self) -> float:
+        """Saved beat-pull strength, snapped to a known slider level."""
+        if self.global_settings is None:
+            return 0.0
+        try:
+            saved = float(self.global_settings.settings.value("quant_simplicity", 0.0))
+        except (TypeError, ValueError):
+            saved = 0.0
+        return saved if saved in QUANT_SIMPLICITY_LEVELS else 0.0
+
+    def on_quant_simplicity_changed(self, index: int):
+        level = QUANT_SIMPLICITY_LEVELS[max(0, min(int(index), len(QUANT_SIMPLICITY_LEVELS) - 1))]
+        self.simplicity_value_label.setText(f"{level:.1f}")
+        if self.global_settings is not None:
+            self.global_settings.settings.setValue("quant_simplicity", float(level))
+
+    def _update_simplicity_enabled(self, *_args):
+        # The beat-pull strength only shapes the smart quantizer, which only
+        # runs when a quantization step is selected at all.
+        smart = (self.quantize_mode_combo.currentData() or "smart") == "smart"
+        enabled = smart and int(self.quantize_combo.currentData() or 0) > 0
+        self.simplicity_slider.setEnabled(enabled)
+        self.simplicity_value_label.setEnabled(enabled)
 
     def _initial_quantization_step(self) -> int:
         if self.global_settings is None:
@@ -492,6 +557,7 @@ class AutoLyricInterface(ScrollArea):
             if step is None:
                 step = 0
             self.global_settings.settings.setValue("quantization_step", int(step))
+        self._update_simplicity_enabled()
 
     def update_lyric_output_options(self, *_args):
         language = self._selected_language()
@@ -583,9 +649,11 @@ class AutoLyricInterface(ScrollArea):
             "export_format": self.get_export_format(),
             "output_lyrics": self.cb_output_lyrics.isChecked(),
             "pitch_curve": self.cb_pitch_curve.isChecked(),
+            "game_first": self.cb_game_first.isChecked(),
             "tempo": self.tempo_spin.value(),
             "quantization_step": self.quantize_combo.currentData(),
             "quantization_mode": self.quantize_mode_combo.currentData(),
+            "quant_simplicity": self._initial_quant_simplicity(),
             "batch_size": self.global_settings.batch_size(),
             "asr_batch_size": self.global_settings.asr_batch_size(),
             "output_dir": self.save_dir_edit.text(),
@@ -649,6 +717,7 @@ class AutoLyricInterface(ScrollArea):
             original_lyrics=values["original_lyrics"] if values["match_lyrics"] else "",
             output_formats=output_formats,
             output_lyrics=values["output_lyrics"],
+            game_first=values["game_first"],
             output_pitch_curve=values["pitch_curve"] if export_format in {"ustx", "vsqx", "svp"} else False,
             slicing_method=values["slicing_method"],
             slice_min_sec=values["slice_min_sec"],
@@ -656,6 +725,7 @@ class AutoLyricInterface(ScrollArea):
             tempo=float(values["tempo"]),
             quantization_step=values["quantization_step"],
             quantization_mode=values["quantization_mode"],
+            quant_simplicity=float(values["quant_simplicity"]),
             pitch_format=values["pitch_format"],
             round_pitch=values["round_pitch"],
             seg_threshold=values["seg_threshold"],
@@ -712,6 +782,7 @@ class AutoLyricInterface(ScrollArea):
         self.worker = WorkerThread(tasks)
         self.worker.log_signal.connect(self.log_msg)
         self.worker.progress_signal.connect(self.on_progress)
+        self.worker.stage_progress_signal.connect(self.on_stage_progress)
         self.worker.finished_signal.connect(self.on_finished)
         self.worker.error_signal.connect(self.on_error)
         self.worker.start()

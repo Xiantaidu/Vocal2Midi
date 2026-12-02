@@ -37,6 +37,7 @@ def _base_values(**overrides) -> dict:
         "export_format": "mid",
         "output_lyrics": True,
         "pitch_curve": True,
+        "game_first": False,
         "tempo": 120.0,
         "quantization_step": 0,
         "quantization_mode": "smart",
@@ -60,6 +61,7 @@ def test_values_round_trip_backend_values(parent_widget):
     assert values["export_format"] == "mid"
     assert values["quantization_step"] == 0
     assert values["quantization_mode"] == "smart"
+    assert values["game_first"] is False
 
 
 def test_dialog_edits_return_backend_values(parent_widget):
@@ -82,6 +84,13 @@ def test_svp_is_an_available_export_format(parent_widget):
     values = dialog.values()
     assert values["export_format"] == "svp"
     assert values["pitch_curve"] is True
+
+
+def test_game_first_setting_round_trips_and_can_be_enabled(parent_widget):
+    dialog = FileSettingsDialog("a.wav", _base_values(game_first=True), parent_widget)
+    assert dialog.values()["game_first"] is True
+    dialog.cb_game_first.setChecked(False)
+    assert dialog.values()["game_first"] is False
 
 
 def test_pinyin_engine_locks_lyric_output(parent_widget):

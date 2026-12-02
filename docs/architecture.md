@@ -84,9 +84,12 @@ The GUI is the primary interactive entrypoint. It collects user settings, launch
 3. slicing
 4. ASR or romaji ASR
 5. lyric matching
-6. HubertFA forced alignment
-7. GAME note extraction
-8. export
+6. TiFA or HubertFA forced alignment
+7. GAME note extraction and export
+
+The saved `game_first` option switches GAME to an earlier stage that runs
+without lyric-duration constraints. The aligned lyrics are then mapped onto
+the independently transcribed notes.
 
 ## Key inference APIs
 
@@ -138,8 +141,8 @@ Responsibilities:
 Responsibilities:
 
 - load the GAME ONNX model set
-- run note extraction with or without lyric alignment
-- align GAME output to word durations when HFA output exists
+- run note extraction from the audio alone (one note list per chunk)
+- per-chunk helpers for the vowel-boundary rules the lyric mapping reuses
 
 ### RMVPE
 
@@ -167,27 +170,29 @@ Responsibilities:
 
 At a high level, the hybrid pipeline looks like this:
 
+By default, alignment precedes lyric-constrained GAME extraction. With
+`game_first` enabled, the independent branches meet during lyric mapping:
+
 ```text
 audio
   -> optional RMVPE
-  -> slicing
-  -> ASR / romaji ASR
-  -> lyric matching and .lab generation
-  -> HubertFA alignment
-  -> GAME note extraction
+  -> slicing -+-> GAME note extraction (audio only) --------\
+              |                                             lyric mapping
+              +-> ASR / romaji ASR                          (inference/pipeline/lyric_mapping.py)
+                  -> lyric matching and .lab generation
+                  -> TiFA / HubertFA alignment -------------/
   -> quantization
   -> export
 ```
 
-There is also a no-lyrics path:
+`inference/pipeline/lyric_mapping.py` anchors every aligned syllable at its
+vowel nucleus and matches the syllables to note onsets with a monotonic DP:
+a syllable takes a note onset (or cuts a legato note that hides two
+syllables), a syllable with no plausible note is dropped and logged, and a
+note that continues the previous syllable becomes a melisma `-`. Chunks
+without a usable alignment keep their GAME notes without lyrics.
 
-```text
-audio
-  -> optional RMVPE
-  -> slicing
-  -> GAME pitch-only extraction
-  -> export
-```
+Without lyrics the whole lyric branch is skipped.
 
 ## Export layer
 

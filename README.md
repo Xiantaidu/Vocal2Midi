@@ -29,29 +29,32 @@ The current runtime is **ONNX-first**:
 
 ## What Vocal2Midi Does
 
-At a high level, the hybrid pipeline looks like this:
+The optional GAME-first mode runs note extraction and lyric alignment as
+independent branches, then maps lyrics onto GAME notes. The default mode uses
+aligned lyric durations as GAME note-extraction constraints.
 
 ```text
-audio
-  -> optional RMVPE pitch curve
-  -> slicing
-  -> ASR: Qwen3-ASR, PinyinASR, or RomajiASR
-  -> lyric matching / .lab generation
-  -> forced alignment: TiFA or HubertFA
-  -> GAME note extraction
-  -> quantization: smart rhythmic alignment or simple
-  -> export: MIDI, USTX, VSQX, TextGrid, WAV
+audio -> optional RMVPE pitch curve -> slicing --+-> GAME note extraction ---------> lyric mapping -> quantization -> export
+                                                 |
+                                                 +-> ASR: Qwen3-ASR, PinyinASR, or RomajiASR
+                                                     -> lyric matching / .lab generation
+                                                     -> forced alignment: TiFA or HubertFA ---/
 ```
 
-There is also a no-lyrics path:
+GAME-first is available as a saved GUI switch and through `--game-first` in
+the CLI:
 
 ```text
-audio
-  -> optional RMVPE pitch curve
-  -> slicing
-  -> GAME pitch-only extraction
-  -> export
+audio -> optional RMVPE pitch curve -> slicing -> ASR/alignment -> lyric-constrained GAME -> export
 ```
+
+In GAME-first mode, the forced aligner only decides which syllable starts on
+which note. Syllables that GAME merged into one legato note are split at the
+aligned boundary, and lyrics that no note can take are dropped with a warning
+instead of shifting every later word.
+
+Without lyrics the lyric branch is skipped and the GAME notes are exported
+directly.
 
 ## Runtime Stack
 
@@ -145,6 +148,7 @@ The GUI is the main way to use Vocal2Midi interactively. It lets you:
 - set slicing mode and slice length bounds
 - choose language and lyric output format: Hanzi, Pinyin, Romaji, Kana, Word, or Jyutping
 - select quantization modes: smart rhythmic alignment or simple quantization
+- enable GAME-first note extraction and lyric mapping per song
 - toggle live UI language and themes
 - provide optional reference lyrics
 - export MIDI, USTX, VSQX, text, CSV, chunk audio, and alignment artifacts

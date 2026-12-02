@@ -61,6 +61,7 @@ class PipelineConfig:
     batch_size: int = 1
     asr_batch_size: int = 2
     output_lyrics: bool = True
+    game_first: bool = False
     rmvpe_model_path: str = ""
     phoneme_asr_model_path: str = ""
     pinyin_asr_model_path: str = ""
@@ -110,6 +111,7 @@ class PipelineConfig:
             "batch_size": self.batch_size,
             "asr_batch_size": self.asr_batch_size,
             "output_lyrics": self.output_lyrics,
+            "game_first": self.game_first,
             "rmvpe_model_path": self.rmvpe_model_path,
             "phoneme_asr_model_path": self.phoneme_asr_model_path,
             "pinyin_asr_model_path": self.pinyin_asr_model_path,

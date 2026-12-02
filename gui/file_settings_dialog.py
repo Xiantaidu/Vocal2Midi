@@ -118,6 +118,15 @@ class FileSettingsDialog(MessageBoxBase):
         self.cb_pitch_curve.setChecked(base_values["pitch_curve"])
         _add_pair(grid, 4, 0, tr("pitch_curve"), self.cb_pitch_curve, self)
 
+        self.cb_game_first = SwitchButton("On", self)
+        self.cb_game_first.setOffText("Off")
+        self.cb_game_first.setChecked(base_values.get("game_first", False))
+        self.cb_game_first.setToolTip(tr("game_first_hint"))
+        game_first_label = BodyLabel(tr("game_first"), self)
+        game_first_label.setToolTip(tr("game_first_hint"))
+        grid.addWidget(game_first_label, 4, 2)
+        grid.addWidget(self.cb_game_first, 4, 3)
+
         self.tempo_spin = BpmSpinBox(self)
         self.tempo_spin.setRange(10, 300)
         self.tempo_spin.setValue(float(base_values["tempo"]))
@@ -192,6 +201,7 @@ class FileSettingsDialog(MessageBoxBase):
             "export_format": self.export_format_combo.currentData(),
             "output_lyrics": self.cb_output_lyrics.isChecked(),
             "pitch_curve": self.cb_pitch_curve.isChecked(),
+            "game_first": self.cb_game_first.isChecked(),
             "tempo": self.tempo_spin.value(),
             "quantization_step": self.quantize_combo.currentData(),
             "quantization_mode": self.quantize_mode_combo.currentData(),
