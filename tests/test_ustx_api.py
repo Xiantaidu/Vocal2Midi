@@ -1,7 +1,9 @@
 import math
 
+import numpy as np
 import yaml
 
+from inference.API.rmvpe_api import RmvpeResult
 from inference.API.ustx_api import save_ustx
 from inference.io.note_io import NoteInfo
 
@@ -51,3 +53,21 @@ def test_ustx_export_writes_ustx_lyric_symbols(tmp_path):
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     lyrics = [note["lyric"] for note in data["voice_parts"][0]["notes"]]
     assert lyrics == ["possible", "+", "+~", "a"]
+
+
+def test_ustx_pitch_curve_matches_openutau_rmvpe_interpolation(tmp_path):
+    path = tmp_path / "pitch.ustx"
+    voiced_mask = np.ones(100, dtype=bool)
+    voiced_mask[40:60] = False
+    result = RmvpeResult(
+        time_step_seconds=0.01,
+        midi_pitch=np.full(100, 61.0, dtype=np.float32),
+        voiced_mask=voiced_mask,
+    )
+    save_ustx([NoteInfo(0.0, 1.0, 60.4, "a")], path, tempo=120, rmvpe_result=result)
+
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    curve = data["voice_parts"][0]["curves"][0]
+    curve_points = list(zip(curve["xs"], curve["ys"]))
+    assert any(value == 100 for _tick, value in curve_points)
+    assert any(384 <= tick < 576 and value == 100 for tick, value in curve_points)

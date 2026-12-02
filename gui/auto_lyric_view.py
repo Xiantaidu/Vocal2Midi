@@ -454,14 +454,14 @@ class AutoLyricInterface(ScrollArea):
     def _initial_export_format_value(self) -> str:
         """Load the selected format, migrating the former export switches."""
         saved_format = str(self.global_settings.settings.value("export_format", "")).strip().lower()
-        return saved_format if saved_format in {"mid", "ustx", "vsqx"} else "mid"
+        return saved_format if saved_format in {"mid", "ustx", "vsqx", "svp"} else "mid"
 
     def on_export_format_changed(self, *_args):
         self.global_settings.settings.setValue("export_format", self.get_export_format())
         self._update_pitch_curve_enabled()
 
     def _update_pitch_curve_enabled(self):
-        enabled = self.get_export_format() in {"ustx", "vsqx"}
+        enabled = self.get_export_format() in {"ustx", "vsqx", "svp"}
         self.pitch_curve_label.setEnabled(enabled)
         self.cb_pitch_curve.setEnabled(enabled)
 
@@ -649,7 +649,7 @@ class AutoLyricInterface(ScrollArea):
             original_lyrics=values["original_lyrics"] if values["match_lyrics"] else "",
             output_formats=output_formats,
             output_lyrics=values["output_lyrics"],
-            output_pitch_curve=values["pitch_curve"] if export_format in {"ustx", "vsqx"} else False,
+            output_pitch_curve=values["pitch_curve"] if export_format in {"ustx", "vsqx", "svp"} else False,
             slicing_method=values["slicing_method"],
             slice_min_sec=values["slice_min_sec"],
             slice_max_sec=values["slice_max_sec"],

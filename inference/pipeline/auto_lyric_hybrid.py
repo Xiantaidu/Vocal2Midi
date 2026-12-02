@@ -22,6 +22,7 @@ from inference.API.game_api import load_game_model, extract_pitches_and_align, e
 from inference.API.rmvpe_api import RmvpeTranscriber
 from inference.API.ustx_api import save_ustx
 from inference.API.vsqx_api import save_vsqx
+from inference.API.svp_api import save_svp
 from inference.device_utils import normalize_runtime_device
 from inference.pipeline.lyric_alignment import (
     PINYIN_ASR_DEFAULT_DIR,
@@ -34,6 +35,7 @@ from inference.pipeline.lyric_alignment import (
     run_qwen_asr_and_fa,
     run_romaji_asr,
 )
+from inference.TiFA.textgrid import save_full_song_textgrid
 from inference.pipeline.memory_utils import free_memory
 
 import logging
@@ -168,12 +170,12 @@ def _extract_pitch_curve(
     device,
     cancel_checker,
 ):
-    """RMVPE pitch curve for USTX/VSQX export; None when not requested.
+    """RMVPE pitch curve for singing-project export; None when not requested.
 
     The transcriber is process-cached: recreating its DirectML session per
     song access-violates onnxruntime on the next song.
     """
-    if not (("ustx" in output_format_set or "vsqx" in output_format_set) and output_pitch_curve):
+    if not (output_format_set.intersection({"ustx", "vsqx", "svp"}) and output_pitch_curve):
         return None
     rmvpe_model = _resolve_rmvpe_path(rmvpe_model_path)
     logger.info(f"[Hybrid Pipeline] Running RMVPE from: {rmvpe_model}")
@@ -310,8 +312,24 @@ def _export_outputs(
     quant_simplicity,
     pitch_format,
     round_pitch,
+    chunks,
+    total_duration,
+    alignment_predictions,
+    cancel_checker,
 ):
     all_notes.sort(key=lambda x: x.onset)
+
+    if "full_textgrid" in ctx.output_format_set:
+        if not output_lyrics:
+            raise ValueError("full_textgrid output requires lyric alignment")
+        save_full_song_textgrid(
+            alignment_predictions or {},
+            chunks,
+            total_duration,
+            ctx.output_dir / f"{ctx.output_key}.TextGrid",
+            cancel_checker=cancel_checker,
+            sample_rate=44100,
+        )
 
     export_asr_match_log = output_lyrics and (("asr_match_log" in ctx.output_format_set) or ("chunks" in ctx.output_format_set))
     if export_asr_match_log:
@@ -334,6 +352,8 @@ def _export_outputs(
         save_ustx(all_notes, ctx.output_dir / f"{ctx.output_key}.ustx", tempo=float(tempo), rmvpe_result=rmvpe_result)
     if "vsqx" in ctx.output_format_set:
         save_vsqx(all_notes, ctx.output_dir / f"{ctx.output_key}.vsqx", tempo=float(tempo), language=ctx.fa_language, rmvpe_result=rmvpe_result)
+    if "svp" in ctx.output_format_set:
+        save_svp(all_notes, ctx.output_dir / f"{ctx.output_key}.svp", tempo=float(tempo), language=ctx.fa_language, rmvpe_result=rmvpe_result)
 
 
 def auto_lyric_hybrid_pipeline(
@@ -442,16 +462,24 @@ def auto_lyric_hybrid_pipeline(
     else:
         logger.warning("\n--- No-Lyrics Mode: skipping ASR/HFA, extracting pitch via GAME only ---\n")
 
-    all_notes = _run_game_stage(
-        chunks, sr, ctx, outcome,
-        ts=ts,
-        game_model_dir=game_model_dir,
-        batch_size=batch_size,
-        seg_threshold=seg_threshold,
-        seg_radius=seg_radius,
-        est_threshold=est_threshold,
-        cancel_checker=cancel_checker,
+    note_formats = {"mid", "txt", "csv", "ustx", "vsqx", "svp"}
+    textgrid_only = (
+        "full_textgrid" in ctx.output_format_set
+        and not ctx.output_format_set.intersection(note_formats)
     )
+    if textgrid_only:
+        all_notes = []
+    else:
+        all_notes = _run_game_stage(
+            chunks, sr, ctx, outcome,
+            ts=ts,
+            game_model_dir=game_model_dir,
+            batch_size=batch_size,
+            seg_threshold=seg_threshold,
+            seg_radius=seg_radius,
+            est_threshold=est_threshold,
+            cancel_checker=cancel_checker,
+        )
 
     _export_outputs(
         all_notes, ctx,
@@ -465,4 +493,8 @@ def auto_lyric_hybrid_pipeline(
         quant_simplicity=quant_simplicity,
         pitch_format=pitch_format,
         round_pitch=round_pitch,
+        chunks=chunks,
+        total_duration=len(waveform) / sr,
+        alignment_predictions=outcome.pred_dict if outcome is not None else {},
+        cancel_checker=cancel_checker,
     )

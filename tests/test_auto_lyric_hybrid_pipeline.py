@@ -142,7 +142,37 @@ def test_no_lyrics_mode_skips_asr_and_hfa(monkeypatch, tmp_path):
     assert (tmp_path / "out").is_dir()
 
 
-def test_pitch_curve_runs_for_ustx_or_vsqx(monkeypatch, tmp_path):
+def test_full_song_textgrid_mode_skips_game_and_passes_source_timeline(monkeypatch, tmp_path):
+    chunks = _patch_common(monkeypatch)
+    chunks[0]["offset"] = 1.25
+    predictions = {"chunk_0": (tmp_path / "chunk.wav", 1.0, [MagicMock()])}
+    monkeypatch.setattr(
+        pipeline, "create_lyric_matcher", lambda *args, **kwargs: MagicMock()
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_run_lyric_alignment",
+        lambda *args, **kwargs: types.SimpleNamespace(
+            chunk_logs=[], pred_dict=predictions, aligned=True
+        ),
+    )
+    run_game = MagicMock()
+    save_full_grid = MagicMock()
+    monkeypatch.setattr(pipeline, "_run_game_stage", run_game)
+    monkeypatch.setattr(pipeline, "save_full_song_textgrid", save_full_grid)
+
+    kwargs = _base_kwargs(tmp_path)
+    kwargs["output_formats"] = ["full_textgrid"]
+    pipeline.auto_lyric_hybrid_pipeline(**kwargs)
+
+    run_game.assert_not_called()
+    save_full_grid.assert_called_once()
+    assert save_full_grid.call_args.args[0] is predictions
+    assert save_full_grid.call_args.args[1] is chunks
+    assert save_full_grid.call_args.args[2] == 0.1
+
+
+def test_pitch_curve_runs_for_singing_project_exports(monkeypatch, tmp_path):
     _patch_common(monkeypatch)
     monkeypatch.setattr(
         pipeline,
@@ -159,11 +189,13 @@ def test_pitch_curve_runs_for_ustx_or_vsqx(monkeypatch, tmp_path):
     constructor = MagicMock(return_value=transcriber)
     save_ustx = MagicMock()
     save_vsqx = MagicMock()
+    save_svp = MagicMock()
     monkeypatch.setattr(pipeline, "RmvpeTranscriber", constructor)
     monkeypatch.setattr(pipeline, "save_ustx", save_ustx)
     monkeypatch.setattr(pipeline, "save_vsqx", save_vsqx)
+    monkeypatch.setattr(pipeline, "save_svp", save_svp)
 
-    for formats in (["ustx"], ["vsqx"], ["ustx", "vsqx"]):
+    for formats in (["ustx"], ["vsqx"], ["svp"], ["ustx", "vsqx", "svp"]):
         kwargs = _base_kwargs(tmp_path)
         kwargs.update(
             output_lyrics=False,
@@ -177,11 +209,13 @@ def test_pitch_curve_runs_for_ustx_or_vsqx(monkeypatch, tmp_path):
     # per-song DirectML session teardown access-violates onnxruntime on the
     # next song, so only the first run may construct it
     assert constructor.call_count == 1
-    assert transcriber.infer.call_count == 3
+    assert transcriber.infer.call_count == 4
     assert save_ustx.call_count == 2
     assert save_vsqx.call_count == 2
+    assert save_svp.call_count == 2
     assert all(call.kwargs["rmvpe_result"] is result for call in save_ustx.call_args_list)
     assert all(call.kwargs["rmvpe_result"] is result for call in save_vsqx.call_args_list)
+    assert all(call.kwargs["rmvpe_result"] is result for call in save_svp.call_args_list)
     pipeline._RMVPE_TRANSCRIBER_CACHE.clear()
 
 

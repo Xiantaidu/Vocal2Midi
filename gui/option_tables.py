@@ -26,6 +26,7 @@ EXPORT_FORMAT_CHOICES = [
     ("mid", "export_fmt_mid"),
     ("ustx", "export_fmt_ustx"),
     ("vsqx", "export_fmt_vsqx"),
+    ("svp", "export_fmt_svp"),
 ]
 QUANT_STEP_CHOICES = [
     (0, "quant_off"),

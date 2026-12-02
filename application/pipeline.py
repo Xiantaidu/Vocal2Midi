@@ -71,9 +71,9 @@ def _validate_model_paths(cfg: PipelineConfig) -> None:
 
     # Pitch curves need RMVPE; fail early rather than mid-run in RmvpeTranscriber.
     wants_pitch_curve = cfg.output_pitch_curve and any(
-        fmt in (cfg.output_formats or []) for fmt in ("ustx", "vsqx")
+        fmt in (cfg.output_formats or []) for fmt in ("ustx", "vsqx", "svp")
     )
-    if wants_pitch_curve and cfg.rmvpe_model_path:
+    if wants_pitch_curve:
         required_paths.append(("RMVPE model path", cfg.rmvpe_model_path))
 
     errors = []

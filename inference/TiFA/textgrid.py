@@ -62,3 +62,73 @@ def save_textgrids(
         tg.write(str(target))
         count += 1
     logger.info(f"[TiFA] Saved {count} TextGrid file(s) to {output_dir}")
+
+
+def save_full_song_textgrid(
+    predictions,
+    chunks: list,
+    total_duration: float,
+    output_path: pathlib.Path,
+    cancel_checker=None,
+    sample_rate: int = 44100,
+) -> None:
+    """Restore chunk-relative TiFA intervals to one original-song TextGrid.
+
+    Slicer offsets are measured on the loaded full waveform. Gaps removed by
+    slicing remain empty intervals on both tiers. A merged chunk keeps any
+    internal silence in its waveform, so its local TiFA times need only the
+    chunk's original offset.
+    """
+    by_chunk = {}
+    for stem, (_wav_path, _duration, words) in predictions.items():
+        by_chunk[_chunk_index(stem)] = words
+
+    word_intervals = []
+    phone_intervals = []
+    for chunk_index, chunk in enumerate(chunks):
+        if cancel_checker and cancel_checker():
+            raise InterruptedError("Task was cancelled")
+        words = by_chunk.get(chunk_index)
+        if words is None:
+            continue
+        offset = float(chunk["offset"])
+        duration = len(chunk["waveform"]) / sample_rate
+        chunk_end = min(float(total_duration), offset + duration)
+        for word in words:
+            start = max(offset, offset + float(word.start))
+            end = min(chunk_end, offset + float(word.end))
+            if end > start:
+                word_intervals.append((start, end, str(word.text)))
+            for phoneme in word.phonemes:
+                phone_start = max(offset, offset + float(phoneme.start))
+                phone_end = min(chunk_end, offset + float(phoneme.end))
+                if phone_end > phone_start:
+                    phone_intervals.append((phone_start, phone_end, str(phoneme.text)))
+
+    def populate(tier, intervals):
+        ordered = sorted(intervals, key=lambda item: (item[0], item[1], item[2]))
+        cursor = 0.0
+        for start, end, label in ordered:
+            start = max(cursor, min(float(total_duration), start))
+            end = min(float(total_duration), end)
+            if start > cursor:
+                tier.add(cursor, start, "")
+            if end > start:
+                tier.add(start, end, label)
+                cursor = end
+        if cursor < total_duration:
+            tier.add(cursor, total_duration, "")
+
+    grid = tg_lib.TextGrid(minTime=0.0, maxTime=float(total_duration))
+    word_tier = tg_lib.IntervalTier(name="words", minTime=0.0, maxTime=float(total_duration))
+    phone_tier = tg_lib.IntervalTier(name="phones", minTime=0.0, maxTime=float(total_duration))
+    populate(word_tier, word_intervals)
+    populate(phone_tier, phone_intervals)
+    grid.append(word_tier)
+    grid.append(phone_tier)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    grid.write(str(output_path))
+    logger.info(
+        f"[TiFA] Saved full-song TextGrid with {len(word_intervals)} word and "
+        f"{len(phone_intervals)} phone intervals to {output_path}"
+    )

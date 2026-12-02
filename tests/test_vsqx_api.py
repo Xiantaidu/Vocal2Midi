@@ -39,12 +39,21 @@ def test_vsqx_export_writes_vocaloid_pitch_controls(tmp_path):
     assert pit
     assert int(pit[0].findtext("v:v", namespaces=ns)) == 0
     assert pit[0].findtext("v:t", namespaces=ns) == "0"
-    assert int(pit[1].findtext("v:v", namespaces=ns)) == 0
+    assert any(
+        int(control.findtext("v:v", namespaces=ns)) == 2047
+        for control in pit
+    )
     assert int(pit[-1].findtext("v:v", namespaces=ns)) == 0
-    assert pit[-1].findtext("v:t", namespaces=ns) == "960"
+    assert int(pit[-1].findtext("v:t", namespaces=ns)) <= 960
 
-    ids = [c.find("v:v", ns).get("id") for c in controls]
-    assert ids == sorted(ids, reverse=True)
+    ticks = [int(control.findtext("v:t", namespaces=ns)) for control in controls]
+    assert ticks == sorted(ticks)
+    at_zero = [
+        control.find("v:v", ns).get("id")
+        for control in controls
+        if control.findtext("v:t", namespaces=ns) == "0"
+    ]
+    assert at_zero == ["P"]
     part = root.find(".//v:vsPart", ns)
     assert part.findtext("v:playTime", namespaces=ns) == "960"
 
@@ -71,8 +80,18 @@ def test_vsqx_pitch_ignores_unvoiced_interpolated_frames(tmp_path):
     assert pit_ticks
     assert not any(240 <= tick < 720 for tick in pit_ticks)
 
+    control_values = [
+        (int(control.findtext("v:t", namespaces=ns)), int(control.findtext("v:v", namespaces=ns)))
+        for control in root.findall(".//v:vsPart/v:cc", ns)
+        if control.find("v:v", ns).get("id") == "P"
+    ]
+    before_gap = max(tick for tick, _value in control_values if tick < 240)
+    after_gap = min(tick for tick, _value in control_values if tick >= 700)
+    assert next(value for tick, value in control_values if tick == before_gap) == 0
+    assert next(value for tick, value in control_values if tick == after_gap) == 0
 
-def test_vsqx_pitch_writes_dynamic_bend_sensitivity_before_pit(tmp_path):
+
+def test_vsqx_pitch_sorts_dynamic_bend_sensitivity_with_pitch_events(tmp_path):
     path = tmp_path / "pbs.vsqx"
     result = RmvpeResult(
         time_step_seconds=0.01,
@@ -84,15 +103,84 @@ def test_vsqx_pitch_writes_dynamic_bend_sensitivity_before_pit(tmp_path):
     root = ET.parse(path).getroot()
     ns = {"v": "http://www.yamaha.co.jp/vocaloid/schema/vsq4/"}
     controls = root.findall(".//v:vsPart/v:cc", ns)
-    ids = [control.find("v:v", ns).get("id") for control in controls]
-    first_pit = ids.index("P")
-
-    assert ids[:first_pit] == ["S", "S"]
-    assert all(control_id == "P" for control_id in ids[first_pit:])
-    assert controls[0].findtext("v:t", namespaces=ns) == "0"
-    assert controls[0].findtext("v:v", namespaces=ns) == "3"
-    assert controls[1].findtext("v:v", namespaces=ns) == "2"
+    ticks = [int(control.findtext("v:t", namespaces=ns)) for control in controls]
+    assert ticks == sorted(ticks)
+    sensitivity_events = [
+        (int(control.findtext("v:t", namespaces=ns)), int(control.findtext("v:v", namespaces=ns)))
+        for control in controls
+        if control.find("v:v", ns).get("id") == "S"
+    ]
+    assert sensitivity_events[0] == (0, 3)
+    assert sensitivity_events[-1][1] == 2
+    at_zero = [
+        control.find("v:v", ns).get("id")
+        for control in controls
+        if control.findtext("v:t", namespaces=ns) == "0"
+    ]
+    assert at_zero == ["S", "P"]
     assert any(
         control.find("v:v", ns).get("id") == "P" and control.findtext("v:v", namespaces=ns) == "8191"
         for control in controls
     )
+
+
+def test_vsqx_pitch_is_relative_to_vocaloid_portamento_baseline():
+    from inference.API.vsqx_api import _vocaloid_baseline_pitch_cents, _vocaloid_pitch_transitions
+
+    notes = [NoteInfo(0.0, 0.5, 60, "a"), NoteInfo(0.5, 1.0, 62, "a")]
+    transitions = _vocaloid_pitch_transitions(notes, tempo=120)
+
+    assert _vocaloid_baseline_pitch_cents(0.48, 60, transitions) == 6108
+
+
+def test_vsqx_pitch_bend_does_not_duplicate_default_note_transition():
+    from inference.API.vsqx_api import (
+        _build_pitch_data,
+        _vocaloid_baseline_pitch_cents,
+        _vocaloid_pitch_transitions,
+    )
+
+    notes = [NoteInfo(0.0, 0.5, 60, "a"), NoteInfo(0.5, 1.0, 62, "a")]
+    transitions = _vocaloid_pitch_transitions(notes, tempo=120)
+    midi_pitch = np.array(
+        [
+            _vocaloid_baseline_pitch_cents(
+                frame_index * 0.01,
+                notes[0 if frame_index < 50 else 1].pitch,
+                transitions,
+            )
+            / 100.0
+            for frame_index in range(100)
+        ],
+        dtype=np.float32,
+    )
+    result = RmvpeResult(
+        time_step_seconds=0.01,
+        midi_pitch=midi_pitch,
+        voiced_mask=np.ones(100, dtype=bool),
+    )
+
+    pitch_events = _build_pitch_data(notes, result, tempo=120)
+    pitch_values = [value for kind, _tick, value in pitch_events if kind == "P"]
+
+    assert pitch_values
+    assert max(abs(value) for value in pitch_values) <= 300
+
+
+def test_vsqx_pitch_sensitivity_supports_the_vocaloid_24_semitone_range(tmp_path):
+    path = tmp_path / "wide-bend.vsqx"
+    result = RmvpeResult(
+        time_step_seconds=0.01,
+        midi_pitch=np.full(100, 75.0, dtype=np.float32),
+        voiced_mask=np.ones(100, dtype=bool),
+    )
+    save_vsqx([NoteInfo(0, 1, 60, "la")], path, tempo=120, rmvpe_result=result)
+
+    root = ET.parse(path).getroot()
+    ns = {"v": "http://www.yamaha.co.jp/vocaloid/schema/vsq4/"}
+    sensitivity = [
+        int(control.findtext("v:v", namespaces=ns))
+        for control in root.findall(".//v:vsPart/v:cc", ns)
+        if control.find("v:v", ns).get("id") == "S"
+    ]
+    assert sensitivity[0] == 15

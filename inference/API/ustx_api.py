@@ -113,42 +113,45 @@ def _build_pitd_curve(notes: list[Any], rmvpe: RmvpeResult, tempo: float) -> tup
     if not notes or rmvpe.midi_pitch.size == 0:
         return [], []
 
-    notes = sorted(notes, key=lambda n: n.onset)
+    notes = sorted(notes, key=lambda note: note.onset)
     xs: list[int] = []
     ys: list[int] = []
     pending: list[_PitchPoint] = []
-    pending_note_idx = -1
-    note_idx = 0
-    for i, mp in enumerate(rmvpe.midi_pitch):
-        t = i * rmvpe.time_step_seconds
-        while note_idx + 1 < len(notes) and notes[note_idx].offset <= t:
-            note_idx += 1
-        if note_idx >= len(notes):
+    pending_note_index = -1
+    note_index = 0
+    for frame_index, pitch_value in enumerate(rmvpe.midi_pitch):
+        time_seconds = frame_index * rmvpe.time_step_seconds
+        while note_index + 1 < len(notes) and notes[note_index].offset <= time_seconds:
+            note_index += 1
+        if note_index >= len(notes):
             break
-        note = notes[note_idx]
-        if pending and pending_note_idx != note_idx:
+        note = notes[note_index]
+        if pending and pending_note_index != note_index:
             _append_smoothed_points(xs, ys, pending)
             pending.clear()
-            pending_note_idx = -1
+            pending_note_index = -1
 
-        if not (note.onset <= t < note.offset):
-            continue
-        if np.isnan(mp):
+        if not (note.onset <= time_seconds < note.offset):
             continue
 
-        dur = max(0.0, note.offset - note.onset)
-        note_offset = t - note.onset
-        edge_trim = min(0.025, dur * 0.15)
-        if dur > edge_trim * 2 and (note_offset < edge_trim or dur - note_offset <= edge_trim):
+        midi_pitch = float(pitch_value)
+        if not np.isfinite(midi_pitch):
             continue
 
-        x = int(round(_to_ticks(t, tempo) / UCurveInterval) * UCurveInterval)
-        y = int(round(np.clip((float(mp) - float(note.pitch)) * 100.0, -1200, 1200)))
-        pending_note_idx = note_idx
-        if pending and pending[-1].x == x:
-            pending[-1] = _PitchPoint(x=x, y=y)
+        duration = note.offset - note.onset
+        offset = time_seconds - note.onset
+        edge_trim = min(0.025, duration * 0.15)
+        if duration > edge_trim * 2 and (offset < edge_trim or duration - offset <= edge_trim):
+            continue
+
+        tick = int(round(_to_ticks(time_seconds, tempo) / UCurveInterval) * UCurveInterval)
+        note_num = int(np.clip(round(float(note.pitch)), 0, 127))
+        cents = int(round(np.clip((midi_pitch - note_num) * 100.0, -1200, 1200)))
+        pending_note_index = note_index
+        if pending and pending[-1].x == tick:
+            pending[-1] = _PitchPoint(x=tick, y=cents)
         else:
-            pending.append(_PitchPoint(x=x, y=y))
+            pending.append(_PitchPoint(x=tick, y=cents))
 
     _append_smoothed_points(xs, ys, pending)
     return xs, ys

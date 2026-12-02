@@ -57,6 +57,16 @@ class TestValidateModelPaths:
 
         _validate_model_paths(base_cfg)
 
+    def test_svp_pitch_curve_requires_rmvpe_model(self, base_cfg, tmp_path):
+        base_cfg.output_lyrics = False
+        base_cfg.game_model_dir = str(tmp_path)
+        base_cfg.output_formats = ["svp"]
+        base_cfg.output_pitch_curve = True
+
+        with pytest.raises(ModelNotFoundError) as exc_info:
+            _validate_model_paths(base_cfg)
+        assert "RMVPE" in exc_info.value.details
+
     def test_empty_string_path_raises(self, base_cfg):
         base_cfg.game_model_dir = ""
         base_cfg.hfa_model_dir = "/exists"

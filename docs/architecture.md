@@ -195,11 +195,14 @@ Relevant modules:
 
 - `inference/io/note_io.py`
 - `inference/API/ustx_api.py`
+- `inference/API/vsqx_api.py`
+- `inference/API/svp_api.py`
 
 The export layer is responsible for writing:
 
 - MIDI
 - USTX
+- VSQX and SVP
 - TXT
 - CSV
 - TextGrid

@@ -57,7 +57,20 @@ same fallback the GUI uses applies.
 | `--lyric-format {pinyin,hanzi,romaji,kana,word}` | Lyric output format. Default: the GUI setting for the language. Must be valid for the language (see matrix below) or the CLI exits with an error. |
 | `--lyrics TEXT` | Reference lyrics inline (improves alignment accuracy). |
 | `--lyrics-file PATH` | Reference lyrics from a UTF-8 text file (overrides `--lyrics`). |
+| `--lyrics-dir PATH` | Use `<ancestor-directory-name>.txt` per input. For example, `audio/song1/clip.wav` uses `PATH/song1.txt`. Cannot be combined with `--lyrics` or `--lyrics-file`. |
 | `--no-lyrics` | Pitch-only mode: ASR and HFA are skipped entirely and outputs contain no lyrics. Cannot be combined with `--lyrics`/`--lyrics-file`. |
+
+### Full-song TextGrid
+
+Use `--formats full_textgrid` to write one `{audio_basename}.TextGrid` with `words` and `phones` tiers spanning the original source duration. Slice-relative TiFA intervals are shifted by each slicer's source offset. Silence removed between slices and slices without successful alignment remain blank intervals. When no note-output format is selected, this mode skips GAME note extraction.
+
+For a directory organized by song, `--lyrics-dir` selects a matching reference by ancestor folder name:
+
+```powershell
+python scripts/auto_lyric_cli.py D:\songs\audio --lyrics-dir D:\songs\lyrics `
+  --language zh --aligner tifa --formats full_textgrid asr_match_log `
+  -o D:\songs\tifa_textgrids
+```
 
 Valid lyric formats per language:
 
@@ -98,13 +111,13 @@ use is not loaded and its model path is not required.
 
 | Option | Description |
 |---|---|
-| `--formats` (one or more of) | `mid`, `txt`, `csv`, `ustx`, `vsqx`, `chunks` (chunk WAVs), `asr_match_log` (per-chunk ASR/matching report). Default `mid`. |
+| `--formats` (one or more of) | `mid`, `txt`, `csv`, `ustx`, `vsqx`, `svp`, `chunks` (chunk WAVs), `asr_match_log` (per-chunk ASR/matching report). Default `mid`. |
 
 ## Pitch options
 
 | Option | Description |
 |---|---|
-| `--pitch-curve` / `--no-pitch-curve` | Embed the RMVPE pitch curve in USTX/VSQX. Requires `--rmvpe-model` when enabled. Default: the GUI setting. |
+| `--pitch-curve` / `--no-pitch-curve` | Embed the RMVPE pitch curve in USTX/VSQX/SVP. Requires `--rmvpe-model` when enabled. Default: the GUI setting. |
 | `--pitch-format {name,number}` | Pitch notation for txt/csv outputs. |
 | `--round-pitch` / `--no-round-pitch` | Round pitch values in text outputs. |
 

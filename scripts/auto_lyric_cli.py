@@ -23,7 +23,10 @@ LYRIC_FORMATS_BY_LANGUAGE = {
 }
 DEFAULT_LYRIC_FORMAT = {"zh": "hanzi", "ja": "romaji", "en": "word", "yue": "hanzi"}
 LYRIC_FORMAT_CHOICES = ("pinyin", "hanzi", "romaji", "kana", "word", "jyutping")
-EXPORT_FORMAT_CHOICES = ("mid", "txt", "csv", "ustx", "vsqx", "chunks", "asr_match_log")
+EXPORT_FORMAT_CHOICES = (
+    "mid", "txt", "csv", "ustx", "vsqx", "svp", "chunks",
+    "asr_match_log", "full_textgrid",
+)
 QUANT_STEP_CHOICES = (0, 480, 240, 120, 60, 30)
 QUANT_MODE_CHOICES = ("smart", "simple")
 
@@ -158,6 +161,12 @@ def build_argparser(defaults: dict) -> argparse.ArgumentParser:
     parser.add_argument("--lyrics", default="", help="Reference lyrics text for alignment")
     parser.add_argument("--lyrics-file", type=Path, default=None,
                         help="Read reference lyrics from a UTF-8 text file (overrides --lyrics)")
+    parser.add_argument(
+        "--lyrics-dir",
+        type=Path,
+        default=None,
+        help="Use <ancestor-directory-name>.txt for each input, e.g. song1/song1.txt.",
+    )
     parser.add_argument("--no-lyrics", action="store_true",
                         help="Skip ASR/HFA and extract pitch only (no lyrics in outputs)")
     parser.add_argument("--slicing", choices=("smart", "heuristic", "default", "grid"), default="smart",
@@ -208,8 +217,18 @@ def validate_args(args) -> None:
         raise ValueError(f"lyric format '{args.lyric_format}' is not valid for language '{args.language}' (valid: {valid})")
     if args.no_lyrics and (args.lyrics or args.lyrics_file):
         raise ValueError("--no-lyrics cannot be combined with --lyrics/--lyrics-file")
+    if args.no_lyrics and args.lyrics_dir is not None:
+        raise ValueError("--no-lyrics cannot be combined with --lyrics-dir")
+    if args.no_lyrics and "full_textgrid" in args.formats:
+        raise ValueError("--no-lyrics cannot be combined with --formats full_textgrid")
+    if "full_textgrid" in args.formats and args.aligner != "tifa":
+        raise ValueError("--formats full_textgrid requires --aligner tifa")
     if args.lyrics_file is not None and not Path(args.lyrics_file).is_file():
         raise FileNotFoundError(f"lyrics file not found: {args.lyrics_file}")
+    if args.lyrics_dir is not None and not Path(args.lyrics_dir).is_dir():
+        raise NotADirectoryError(f"lyrics directory not found: {args.lyrics_dir}")
+    if args.lyrics_dir is not None and (args.lyrics_file is not None or args.lyrics):
+        raise ValueError("--lyrics-dir cannot be combined with --lyrics/--lyrics-file")
     if not 0 < args.min_seconds <= args.max_seconds:
         raise ValueError(f"invalid slice duration bounds: min={args.min_seconds}, max={args.max_seconds}")
     if args.nsteps <= 0:
@@ -262,7 +281,22 @@ def build_config(args, audio_path: Path, ts_list: list, asr_session=None):
     output_lyrics = not args.no_lyrics
     original_lyrics = ""
     if output_lyrics:
-        if args.lyrics_file is not None:
+        if args.lyrics_dir is not None:
+            lyric_path = next(
+                (
+                    Path(args.lyrics_dir) / f"{ancestor.name}.txt"
+                    for ancestor in audio_path.resolve().parents
+                    if (Path(args.lyrics_dir) / f"{ancestor.name}.txt").is_file()
+                ),
+                None,
+            )
+            if lyric_path is None:
+                raise FileNotFoundError(
+                    f"No reference lyric file matches an ancestor of {audio_path} "
+                    f"under {args.lyrics_dir}"
+                )
+            original_lyrics = lyric_path.read_text(encoding="utf-8").strip()
+        elif args.lyrics_file is not None:
             original_lyrics = Path(args.lyrics_file).read_text(encoding="utf-8").strip()
         elif args.lyrics:
             original_lyrics = args.lyrics.strip()

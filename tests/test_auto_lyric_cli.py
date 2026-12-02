@@ -62,6 +62,14 @@ def test_argparser_accepts_flags(defaults):
     assert args.no_recursive is True
 
 
+def test_argparser_accepts_svp_export(defaults):
+    args = auto_lyric_cli.build_argparser(defaults).parse_args(
+        ["a.wav", "--formats", "svp", "--pitch-curve"]
+    )
+    assert args.formats == ["svp"]
+    assert args.pitch_curve is True
+
+
 def test_validate_args_rejects_invalid_language_format(defaults):
     parser = auto_lyric_cli.build_argparser(defaults)
     args = parser.parse_args(["a.wav", "--language", "ja", "--lyric-format", "hanzi"])
@@ -86,6 +94,37 @@ def test_validate_args_missing_lyrics_file(defaults):
     parser = auto_lyric_cli.build_argparser(defaults)
     args = parser.parse_args(["a.wav", "--lyrics-file", "missing.txt"])
     with pytest.raises(FileNotFoundError):
+        auto_lyric_cli.validate_args(args)
+
+
+def test_lyrics_dir_selects_reference_by_song_ancestor(tmp_path, defaults):
+    lyrics_dir = tmp_path / "lyrics"
+    lyrics_dir.mkdir()
+    lyric_file = lyrics_dir / "song1.txt"
+    lyric_file.write_text("人工确认的完整歌词", encoding="utf-8")
+    audio_path = tmp_path / "audio" / "song1" / "song1 (1).wav"
+    audio_path.parent.mkdir(parents=True)
+    audio_path.write_bytes(b"audio")
+    parser = auto_lyric_cli.build_argparser(defaults)
+    args = parser.parse_args([
+        str(audio_path),
+        "--lyrics-dir", str(lyrics_dir),
+        "--formats", "full_textgrid",
+    ])
+
+    config = auto_lyric_cli.build_config(args, audio_path, ts_list=[0.0])
+
+    assert config.original_lyrics == "人工确认的完整歌词"
+    assert config.output_formats == ["full_textgrid"]
+
+
+def test_full_textgrid_requires_tifa(defaults):
+    parser = auto_lyric_cli.build_argparser(defaults)
+    args = parser.parse_args([
+        "song.wav", "--aligner", "hfa", "--formats", "full_textgrid"
+    ])
+
+    with pytest.raises(ValueError, match="requires --aligner tifa"):
         auto_lyric_cli.validate_args(args)
 
 

@@ -318,6 +318,7 @@ Depending on the selected workflow, Vocal2Midi can export:
 - `.mid`
 - `.ustx`
 - `.vsqx`
+- `.svp`
 - `.txt`
 - `.csv`
 - `TextGrid`

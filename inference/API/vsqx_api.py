@@ -10,10 +10,11 @@ import logging
 logger = logging.getLogger(__name__)
 PPQ=480
 _PITCH_MAX=8191
+_PITCH_MIN=-8192
+_PITCH_BEND_RANGE_CENTS=2400
 _DEFAULT_PBS=2
 _MIN_SECTION_BREAK=480
 _TICK_STEP=5
-_NOTE_PITCH_LEAD_IN=40
 _G2P=None
 def _t(s,b): return int(round(s*b*8.0))
 def _vsqx_lyric(value):
@@ -25,89 +26,198 @@ def _vsqx_lyric(value):
     return value.split()[0] if value.split() else 'a'
 
 
-def _build_pitch_data(notes,rmvpe,tempo):
-    if not notes or rmvpe.midi_pitch.size==0:
-        return []
-    ns=sorted(notes,key=lambda n:n.onset)
-    xs=[]; ys=[]
-    pending: list[_PitchPoint]=[]
-    pending_ni=-1
-    ni=0
+def _vocaloid_pitch_transitions(notes, tempo: float) -> list[dict[str, float]]:
+    ticks_per_second = tempo * 8.0
 
-    def flush_pending(note_index):
-        if not pending or note_index < 0:
-            return
-        local_xs=[]; local_ys=[]
-        _append_smoothed_points(local_xs,local_ys,pending)
-        if not local_xs:
-            return
-        for x,y in zip(local_xs,local_ys):
-            if xs and xs[-1]==x:
-                ys[-1]=y
-            else:
-                xs.append(x); ys.append(y)
+    def actual_seconds(tick: int) -> float:
+        return tick / ticks_per_second
 
-    for i,mp in enumerate(rmvpe.midi_pitch):
-        t=i*rmvpe.time_step_seconds
-        while ni+1<len(ns) and ns[ni].offset<=t: ni+=1
-        if ni>=len(ns): break
-        n=ns[ni]
-        if pending and pending_ni!=ni:
-            flush_pending(pending_ni)
-            pending.clear()
-            pending_ni=-1
-        if not(n.onset<=t<n.offset): continue
-        if rmvpe.voiced_mask is not None:
-            if i>=rmvpe.voiced_mask.size or not bool(rmvpe.voiced_mask[i]):
-                continue
-        if np.isnan(mp): continue
-        dur=max(0.0,n.offset-n.onset)
-        off=t-n.onset
-        et=min(0.025,dur*0.15)
-        if dur>et*2 and(off<et or dur-off<=et): continue
-        x=int(round(_to_ticks(t,tempo)/_TICK_STEP)*_TICK_STEP)
-        note_num=int(np.clip(round(n.pitch),0,127))
-        y=int(round(np.clip((float(mp)-note_num)*100.0,-1200,1200)))
-        pending_ni=ni
-        if pending and pending[-1].x==x:
-            pending[-1]=_PitchPoint(x=x,y=y)
+    def max_portamento(note) -> tuple[float, float]:
+        length = max(1, _t(note.offset, tempo) - _t(note.onset, tempo))
+        max_ticks = 0.15 * length
+        if max_ticks >= 60:
+            max_ticks = 60
+        elif length <= 120:
+            max_ticks = length / 2
+        end_tick = _t(note.offset, tempo)
+        max_seconds = actual_seconds(int(end_tick - max_ticks * 0.4)) - actual_seconds(
+            int(end_tick - max_ticks * 1.4)
+        )
+        return max_ticks, max_seconds
+
+    transitions = []
+    ordered_notes = sorted(notes, key=lambda note: note.onset)
+    for left, right in zip(ordered_notes, ordered_notes[1:]):
+        left_start = _t(left.onset, tempo)
+        left_end = _t(left.offset, tempo)
+        right_start = _t(right.onset, tempo)
+        right_end = _t(right.offset, tempo)
+        if right_start != left_end:
+            continue
+
+        left_pitch = int(np.clip(round(left.pitch), 0, 127))
+        right_pitch = int(np.clip(round(right.pitch), 0, 127))
+        if left_pitch == right_pitch:
+            continue
+
+        max_ticks, max_seconds = max_portamento(left)
+        current_length = max(1, left_end - left_start)
+        current_portamento = min(current_length / ticks_per_second * 0.15, max_seconds)
+        next_length = max(1, right_end - right_start)
+        next_portamento = min(next_length / ticks_per_second * 0.15, max_seconds)
+        middle_tick = (right_start + left_end) / 2 - max_ticks * 0.4
+        middle_time = actual_seconds(int(middle_tick))
+        interval = actual_seconds(int(middle_tick)) - actual_seconds(
+            int(middle_tick - max_ticks)
+        )
+        if interval <= max_seconds:
+            start_time = middle_time - current_portamento
+            end_time = middle_time + next_portamento
         else:
-            pending.append(_PitchPoint(x=x,y=y))
-    flush_pending(pending_ni)
-    if not xs: return []
-    first_note_tick=_to_ticks(ns[0].onset,tempo)
-    last_note_tick=max(_to_ticks(n.offset,tempo) for n in ns)
-    leading_zero_ticks={
-        max(0,((first_note_tick-_NOTE_PITCH_LEAD_IN)//_TICK_STEP)*_TICK_STEP),
-        max(0,xs[0]-_TICK_STEP),
-    }
-    for tick in sorted((t for t in leading_zero_ticks if t<xs[0]),reverse=True):
-        xs.insert(0,tick)
-        ys.insert(0,0)
-    trailing_zero_ticks={xs[-1]+_TICK_STEP,last_note_tick}
-    for tick in sorted(t for t in trailing_zero_ticks if t>xs[-1]):
-        xs.append(tick)
-        ys.append(0)
-    events=[]
-    sections=[]
-    for idx in range(len(xs)):
-        if sections and xs[idx]-xs[idx-1]>=_MIN_SECTION_BREAK:
+            start_time = middle_time - max_seconds
+            end_time = middle_time + max_seconds
+        transitions.append(
+            {
+                "start": start_time,
+                "end": end_time,
+                "left_pitch_cents": left_pitch * 100.0,
+                "pitch_change_cents": (right_pitch - left_pitch) * 100.0,
+            }
+        )
+    return transitions
+
+
+def _vocaloid_baseline_pitch_cents(
+    time_seconds: float,
+    note_pitch: int,
+    transitions: list[dict[str, float]],
+) -> float:
+    for transition in reversed(transitions):
+        if transition["start"] <= time_seconds < transition["end"]:
+            ratio = (time_seconds - transition["start"]) / (
+                transition["end"] - transition["start"]
+            )
+            interpolation = math.sin(ratio * math.pi) / 2 if ratio <= 0.5 else ratio
+            return transition["left_pitch_cents"] + (
+                transition["pitch_change_cents"] * interpolation
+            )
+    return note_pitch * 100.0
+
+
+def _build_pitch_data(notes, rmvpe, tempo):
+    if (
+        not notes
+        or rmvpe.midi_pitch.size == 0
+        or not np.isfinite(rmvpe.time_step_seconds)
+        or rmvpe.time_step_seconds <= 0
+    ):
+        return []
+
+    ordered_notes = sorted(notes, key=lambda note: note.onset)
+    transitions = _vocaloid_pitch_transitions(ordered_notes, tempo)
+    ticks_per_second = tempo * 8.0
+    points_by_tick: dict[int, int] = {}
+    segments: list[list[_PitchPoint]] = []
+    pending: list[_PitchPoint] = []
+    max_fill_gap_seconds = 12 * _TICK_STEP / ticks_per_second
+    note_index = 0
+    previous_time: float | None = None
+    previous_note_index: int | None = None
+    for frame_index, pitch_value in enumerate(rmvpe.midi_pitch):
+        time_seconds = frame_index * rmvpe.time_step_seconds
+        while note_index + 1 < len(ordered_notes) and ordered_notes[note_index].offset <= time_seconds:
+            note_index += 1
+        if note_index >= len(ordered_notes):
+            break
+        note = ordered_notes[note_index]
+        if not (note.onset <= time_seconds < note.offset):
+            continue
+        voiced = rmvpe.voiced_mask is None or (
+            frame_index < rmvpe.voiced_mask.size and bool(rmvpe.voiced_mask[frame_index])
+        )
+        midi_pitch = float(pitch_value)
+        if not voiced or not np.isfinite(midi_pitch):
+            continue
+
+        duration = note.offset - note.onset
+        offset = time_seconds - note.onset
+        edge_trim = min(0.025, duration * 0.15)
+        if duration > edge_trim * 2 and (offset < edge_trim or duration - offset <= edge_trim):
+            continue
+
+        if pending and previous_time is not None and previous_note_index is not None:
+            note_gap = max(0.0, note.onset - ordered_notes[previous_note_index].offset)
+            if time_seconds - previous_time > max_fill_gap_seconds or (
+                note_index != previous_note_index and note_gap > max_fill_gap_seconds
+            ):
+                segments.append(pending)
+                pending = []
+
+        tick = int(round(_to_ticks(time_seconds, tempo) / _TICK_STEP) * _TICK_STEP)
+        note_pitch = int(np.clip(round(note.pitch), 0, 127))
+        baseline_time = tick / ticks_per_second
+        baseline = _vocaloid_baseline_pitch_cents(
+            baseline_time,
+            note_pitch,
+            transitions,
+        )
+        cents = int(
+            round(
+                np.clip(
+                    midi_pitch * 100.0 - baseline,
+                    -_PITCH_BEND_RANGE_CENTS,
+                    _PITCH_BEND_RANGE_CENTS,
+                )
+            )
+        )
+        if pending and pending[-1].x == tick:
+            pending[-1] = _PitchPoint(x=tick, y=cents)
+        else:
+            pending.append(_PitchPoint(x=tick, y=cents))
+        previous_time = time_seconds
+        previous_note_index = note_index
+
+    if pending:
+        segments.append(pending)
+
+    for segment_index, segment in enumerate(segments):
+        xs: list[int] = []
+        ys: list[int] = []
+        _append_smoothed_points(xs, ys, segment)
+        if not xs:
+            continue
+
+        start_tick = max(0, xs[0] - _TICK_STEP)
+        if segment_index == 0:
+            start_tick = max(0, start_tick - 35)
+        points_by_tick[start_tick] = 0
+        points_by_tick.update(zip(xs, ys))
+        points_by_tick[xs[-1] + _TICK_STEP] = 0
+
+    if not points_by_tick:
+        return []
+
+    sections: list[list[tuple[int, int]]] = []
+    for point in sorted(points_by_tick.items()):
+        if sections and point[0] - sections[-1][-1][0] >= _MIN_SECTION_BREAK:
             sections.append([])
-        if not sections: sections.append([])
-        sections[-1].append((xs[idx],ys[idx]))
-    for sec in sections:
-        max_abs=max(abs(v) for _,v in sec)
-        pbs=max(_DEFAULT_PBS,int(np.ceil(max_abs/100.0)))
-        if pbs>_DEFAULT_PBS:
-            events.append(('S',sec[0][0],pbs))
-        for tick,cents in sec:
-            pit=int(round(cents*_PITCH_MAX/(pbs*100.0)))
-            pit=max(-_PITCH_MAX,min(_PITCH_MAX,pit))
-            events.append(('P',tick,pit))
-        if pbs>_DEFAULT_PBS:
-            reset_tick=sec[-1][0]+_MIN_SECTION_BREAK//2
-            events.append(('S',reset_tick,_DEFAULT_PBS))
-    return events
+        if not sections:
+            sections.append([])
+        sections[-1].append(point)
+
+    events = []
+    for section in sections:
+        max_abs_cents = max(abs(value) for _tick, value in section)
+        sensitivity = min(24, max(_DEFAULT_PBS, int(np.ceil(max_abs_cents / 100.0))))
+        if sensitivity > _DEFAULT_PBS:
+            events.append(("S", section[0][0], sensitivity))
+        for tick, cents in section:
+            pit = int(np.clip(cents * _PITCH_MAX / (sensitivity * 100.0), _PITCH_MIN, _PITCH_MAX))
+            events.append(("P", tick, pit))
+        if sensitivity > _DEFAULT_PBS:
+            reset_tick = section[-1][0] + _MIN_SECTION_BREAK // 2
+            events.append(("S", reset_tick, _DEFAULT_PBS))
+    return sorted(events, key=lambda event: (event[1], 0 if event[0] == "S" else 1))
 
 
 def save_vsqx(notes:list[Any],filepath:Path,tempo:float=120.0,language:str='zh',rmvpe_result:RmvpeResult|None=None)->None:
@@ -207,17 +317,10 @@ def save_vsqx(notes:list[Any],filepath:Path,tempo:float=120.0,language:str='zh',
     P.append('\t\t\t\t<bs>0</bs>')
     P.append('\t\t\t\t<pc>0</pc>')
     P.append('\t\t\t</singer>')
-    s_events=[(t,v) for k,t,v in pitch_events if k=='S']
-    p_events=[(t,v) for k,t,v in pitch_events if k=='P']
-    for tick,val in s_events:
+    for kind,tick,val in pitch_events:
         P.append('\t\t\t<cc>')
         P.append(f'\t\t\t\t<t>{tick}</t>')
-        P.append(f'\t\t\t\t<v id="S">{val}</v>')
-        P.append('\t\t\t</cc>')
-    for tick,val in p_events:
-        P.append('\t\t\t<cc>')
-        P.append(f'\t\t\t\t<t>{tick}</t>')
-        P.append(f'\t\t\t\t<v id="P">{val}</v>')
+        P.append(f'\t\t\t\t<v id="{kind}">{val}</v>')
         P.append('\t\t\t</cc>')
     note_lines=[]
     for n0 in valid:

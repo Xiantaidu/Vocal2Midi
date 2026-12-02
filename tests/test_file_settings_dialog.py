@@ -75,6 +75,15 @@ def test_dialog_edits_return_backend_values(parent_widget):
     assert values["lyric_output"] == "romaji"
 
 
+def test_svp_is_an_available_export_format(parent_widget):
+    assert ("svp", "export_fmt_svp") in option_tables.EXPORT_FORMAT_CHOICES
+    dialog = FileSettingsDialog("a.wav", _base_values(), parent_widget)
+    dialog.export_format_combo.setCurrentIndex(dialog.export_format_combo.findData("svp"))
+    values = dialog.values()
+    assert values["export_format"] == "svp"
+    assert values["pitch_curve"] is True
+
+
 def test_pinyin_engine_locks_lyric_output(parent_widget):
     dialog = FileSettingsDialog(
         "a.wav", _base_values(chinese_asr_engine="pinyin", lyric_output="hanzi"), parent_widget

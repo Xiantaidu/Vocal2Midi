@@ -85,6 +85,7 @@ _STRINGS: dict[str, dict[str, str]] = {
     "export_fmt_mid": {"zh": "MIDI", "en": "MIDI", "ja": "MIDI"},
     "export_fmt_ustx": {"zh": "USTX", "en": "USTX", "ja": "USTX"},
     "export_fmt_vsqx": {"zh": "VSQX", "en": "VSQX", "ja": "VSQX"},
+    "export_fmt_svp": {"zh": "SVP (Synthesizer V)", "en": "SVP (Synthesizer V)", "ja": "SVP (Synthesizer V)"},
     "pitch_curve": {"zh": "输出音高曲线", "en": "Pitch Curve", "ja": "ピッチカーブを出力"},
     "output_settings": {"zh": "输出设置", "en": "Output Settings", "ja": "出力設定"},
     "tempo_bpm": {"zh": "Tempo BPM:", "en": "Tempo BPM:", "ja": "テンポ BPM:"},
