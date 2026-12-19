@@ -277,6 +277,7 @@ def process_asr_to_phonemes(
 
     chars_dict = {}
     chunk_logs = []
+    lyric_cursor = None
 
     def _extract_text(res):
         if res is None:
@@ -364,13 +365,16 @@ def process_asr_to_phonemes(
         elif matcher:
             asr_text_list, asr_phonetic_list = matcher.process_asr_content(text)
             if asr_phonetic_list:
-                matched_text, matched_phonetic, reason = matcher.align_lyric_with_asr(
+                matched_text, matched_phonetic, match_start, match_end, reason = matcher.align_lyric_with_asr_span(
                     asr_phonetic=asr_phonetic_list,
                     lyric_text=matcher.lyric_text_list,
-                    lyric_phonetic=matcher.lyric_phonetic_list
+                    lyric_phonetic=matcher.lyric_phonetic_list,
+                    hint_start=lyric_cursor,
                 )
                 match_reason = reason or ""
                 if matched_phonetic:
+                    if match_end is not None and match_end > 0:
+                        lyric_cursor = int(match_end)
                     pinyin_str = matched_phonetic
                     chars = _select_matched_display_tokens(language, lyric_output_mode, matched_text, matched_phonetic)
                     matched_lyric_text = matched_text

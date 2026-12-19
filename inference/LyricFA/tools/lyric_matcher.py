@@ -62,14 +62,30 @@ class LyricMatcher:
             self,
             asr_phonetic: List[str],
             lyric_text: List[str],
-            lyric_phonetic: List[str]
+            lyric_phonetic: List[str],
+            hint_start: Optional[int] = None,
     ) -> Tuple[str, str, str]:
         matched_text, matched_phonetic, _, _, reason = self.aligner.find_best_match_and_return_lyrics(
             input_pronunciation=asr_phonetic,
             reference_text=lyric_text,
-            reference_pronunciation=lyric_phonetic
+            reference_pronunciation=lyric_phonetic,
+            hint_start=hint_start,
         )
         return matched_text, matched_phonetic, reason
+
+    def align_lyric_with_asr_span(
+            self,
+            asr_phonetic: List[str],
+            lyric_text: List[str],
+            lyric_phonetic: List[str],
+            hint_start: Optional[int] = None,
+    ) -> Tuple[str, str, int, int, str]:
+        return self.aligner.find_best_match_and_return_lyrics(
+            input_pronunciation=asr_phonetic,
+            reference_text=lyric_text,
+            reference_pronunciation=lyric_phonetic,
+            hint_start=hint_start,
+        )
 
     @staticmethod
     def save_to_json(json_path: str, text: str, phonetic: str) -> None:
