@@ -104,3 +104,59 @@ def test_svp_pitch_delta_does_not_duplicate_default_note_transition():
 
     assert pitch_delta
     assert max(abs(value) for value in pitch_delta[1::2]) <= 20
+
+
+def test_svp_disables_default_vibrato_only_when_pitch_curve_is_written(tmp_path):
+    notes = [NoteInfo(0.0, 1.0, 60, "a")]
+    auto_path = tmp_path / "auto.svp"
+    save_svp(notes, auto_path, tempo=120)
+    assert _load_svp(auto_path)["tracks"][0]["mainRef"]["voice"]["dF0Vbr"] == 1.0
+
+    manual_path = tmp_path / "manual.svp"
+    result = RmvpeResult(
+        time_step_seconds=0.01,
+        midi_pitch=np.full(100, 60.2, dtype=np.float32),
+        voiced_mask=np.ones(100, dtype=bool),
+    )
+    save_svp(notes, manual_path, tempo=120, rmvpe_result=result)
+    assert _load_svp(manual_path)["tracks"][0]["mainRef"]["voice"]["dF0Vbr"] == 0.0
+
+
+def test_svp_loudness_curve_tracks_dynamics_and_can_be_disabled(tmp_path):
+    sr = 16000
+    t = np.arange(sr * 2, dtype=np.float32) / sr
+    env = np.where(t < 1.0, 0.05, 0.5).astype(np.float32)
+    waveform = env * np.sin(2.0 * np.pi * 440.0 * t).astype(np.float32)
+    notes = [
+        NoteInfo(0.0, 0.8, 60, "a"),
+        NoteInfo(1.0, 1.8, 60, "b"),
+    ]
+    rmvpe = RmvpeResult(
+        time_step_seconds=0.01,
+        midi_pitch=np.full(200, 60.0, dtype=np.float32),
+        voiced_mask=np.ones(200, dtype=bool),
+    )
+
+    loud_path = tmp_path / "loud.svp"
+    save_svp(notes, loud_path, tempo=60, rmvpe_result=rmvpe, waveform=waveform, sr=sr)
+    loud = _load_svp(loud_path)["tracks"][0]["mainGroup"]["parameters"]["loudness"]
+    pts = list(zip(loud["points"][::2], loud["points"][1::2]))
+    assert pts
+    xs = np.array([b for b, _ in pts], dtype=np.float64)
+    ys = np.array([v for _, v in pts], dtype=np.float64)
+    first = float(np.interp(round(0.4 * 705_600_000), xs, ys))
+    second = float(np.interp(round(1.4 * 705_600_000), xs, ys))
+    assert second > first + 8.0
+    assert all(-12.0 <= v <= 4.0 for _, v in pts)
+
+    disabled_path = tmp_path / "disabled.svp"
+    save_svp(
+        notes,
+        disabled_path,
+        tempo=60,
+        rmvpe_result=rmvpe,
+        waveform=waveform,
+        sr=sr,
+        transfer_loudness=False,
+    )
+    assert _load_svp(disabled_path)["tracks"][0]["mainGroup"]["parameters"]["loudness"]["points"] == []

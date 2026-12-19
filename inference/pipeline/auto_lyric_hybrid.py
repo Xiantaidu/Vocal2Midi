@@ -467,6 +467,7 @@ def _export_outputs(
     alignment_predictions,
     sr,
     cancel_checker=None,
+    waveform=None,
 ):
     # The aligners export the chunk WAVs next to their TextGrids; without an
     # alignment the sliced audio is written here instead.
@@ -511,7 +512,15 @@ def _export_outputs(
     if "vsqx" in ctx.output_format_set:
         save_vsqx(all_notes, ctx.output_dir / f"{ctx.output_key}.vsqx", tempo=float(tempo), language=ctx.fa_language, rmvpe_result=rmvpe_result)
     if "svp" in ctx.output_format_set:
-        save_svp(all_notes, ctx.output_dir / f"{ctx.output_key}.svp", tempo=float(tempo), language=ctx.fa_language, rmvpe_result=rmvpe_result)
+        save_svp(
+            all_notes,
+            ctx.output_dir / f"{ctx.output_key}.svp",
+            tempo=float(tempo),
+            language=ctx.fa_language,
+            rmvpe_result=rmvpe_result,
+            waveform=waveform if rmvpe_result is not None else None,
+            sr=sr if rmvpe_result is not None else None,
+        )
 
 
 def auto_lyric_hybrid_pipeline(
@@ -692,6 +701,7 @@ def auto_lyric_hybrid_pipeline(
         alignment_predictions=outcome.pred_dict if outcome is not None else {},
         sr=sr,
         cancel_checker=cancel_checker,
+        waveform=waveform,
     )
 
 

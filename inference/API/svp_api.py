@@ -14,6 +14,7 @@ from inference.API.ustx_api import _PitchPoint, _append_smoothed_points, _to_tic
 
 logger = logging.getLogger(__name__)
 
+_SVP_BLICK_PER_QUARTER = 705_600_000
 _SVP_TICK_RATE = 1_470_000
 _SVP_PITCH_RANGE = 1200
 _SVP_BASE_TRANSITION_MAX_GAP = 0.01
@@ -33,6 +34,148 @@ def _uuid() -> str:
 
 def _position(seconds: float, tempo: float) -> int:
     return _to_ticks(seconds, tempo) * _SVP_TICK_RATE
+
+
+def _to_blick(seconds: float, tempo: float) -> int:
+    return int(round(float(seconds) * _SVP_BLICK_PER_QUARTER * float(tempo) / 60.0))
+
+
+def _rdp_simplify_points(
+    ordered: list[tuple[int, float]],
+    tolerance: float,
+    pinned_blicks: set[int] | None = None,
+) -> list[tuple[int, float]]:
+    """Iterative Ramer-Douglas-Peucker simplification keeping pinned anchors."""
+    if tolerance <= 0.0 or len(ordered) <= 2:
+        return ordered
+
+    keep = [False] * len(ordered)
+    keep[0] = True
+    keep[-1] = True
+    if pinned_blicks:
+        for idx, (blick, _) in enumerate(ordered):
+            if blick in pinned_blicks:
+                keep[idx] = True
+
+    kept_indices = [idx for idx, flag in enumerate(keep) if flag]
+    stack = [(kept_indices[k], kept_indices[k + 1]) for k in range(len(kept_indices) - 1)]
+
+    while stack:
+        lo, hi = stack.pop()
+        if hi - lo <= 1:
+            continue
+        x0, y0 = float(ordered[lo][0]), float(ordered[lo][1])
+        x1, y1 = float(ordered[hi][0]), float(ordered[hi][1])
+        dx = x1 - x0
+
+        max_err = -1.0
+        max_idx = lo
+        for i in range(lo + 1, hi):
+            xi, yi = float(ordered[i][0]), float(ordered[i][1])
+            interp = y0 if dx <= 0.0 else y0 + (y1 - y0) * ((xi - x0) / dx)
+            err = abs(yi - interp)
+            if err > max_err:
+                max_err = err
+                max_idx = i
+
+        if max_err > tolerance:
+            keep[max_idx] = True
+            stack.append((lo, max_idx))
+            stack.append((max_idx, hi))
+
+    return [pt for pt, k in zip(ordered, keep) if k]
+
+
+def _build_loudness_curve(
+    notes: list[Any],
+    waveform: np.ndarray,
+    sr: int,
+    tempo: float,
+    *,
+    step_seconds: float = 0.01,
+    scale: float = 0.6,
+    min_db: float = -12.0,
+    max_db: float = 4.0,
+    simplify_tolerance_db: float = 0.5,
+) -> list[float]:
+    """Build a Synthesizer V ``loudness`` curve (dB) from the dry vocal RMS envelope.
+
+    Normalizes 0 dB to the 75th percentile of active in-note frames, applies a
+    mild compression ``scale`` so Synthesizer V's built-in dynamics are not
+    over-amplified, anchors long rests at 0 dB to protect consonant attacks,
+    and simplifies redundant frames with RDP.
+    """
+    y = np.asarray(waveform, dtype=np.float32)
+    if y.ndim > 1:
+        y = np.mean(y, axis=0) if y.shape[0] <= y.shape[1] else np.mean(y, axis=1)
+    if y.size == 0 or not sr or sr <= 0 or not notes:
+        return []
+
+    step = max(float(step_seconds), 1e-4)
+    hop = max(1, int(round(sr * step)))
+    win = max(hop, int(round(sr * 0.025)))
+    sq = y.astype(np.float64) ** 2
+    kernel = np.ones(win, dtype=np.float64) / float(win)
+    power = np.convolve(sq, kernel, mode="same")[::hop]
+    rms = np.sqrt(np.maximum(power, 1e-12))
+    db = 20.0 * np.log10(rms)
+
+    if db.size >= 5:
+        sk = np.array([1.0, 2.0, 3.0, 2.0, 1.0], dtype=np.float64) / 9.0
+        db = np.convolve(db, sk, mode="same")
+
+    times = np.arange(db.size, dtype=np.float64) * (hop / float(sr))
+    onsets = np.asarray([float(n.onset) for n in notes], dtype=np.float64)
+    idx = np.searchsorted(onsets, times, side="right") - 1
+
+    in_note = np.zeros(db.size, dtype=bool)
+    for i, nidx in enumerate(idx):
+        if 0 <= nidx < len(notes):
+            note = notes[nidx]
+            if float(note.onset) <= times[i] < float(note.offset):
+                in_note[i] = True
+
+    active_db = db[in_note & (db > -45.0)]
+    if active_db.size == 0:
+        return []
+    ref_db = float(np.percentile(active_db, 75))
+    rel_db = np.clip((db - ref_db) * float(scale), float(min_db), float(max_db))
+
+    points: dict[int, float] = {}
+    pinned_blicks: set[int] = set()
+    for i in range(db.size):
+        if in_note[i]:
+            points[_to_blick(float(times[i]), tempo)] = float(rel_db[i])
+
+    def add_zero(seconds: float) -> None:
+        blick = _to_blick(seconds, tempo)
+        if blick not in points:
+            points[blick] = 0.0
+        pinned_blicks.add(blick)
+
+    first_onset = float(notes[0].onset)
+    if first_onset >= 0.10:
+        add_zero(0.0)
+        add_zero(max(0.0, first_onset - 0.04))
+    for i in range(len(notes) - 1):
+        gap_start = float(notes[i].offset)
+        gap_end = float(notes[i + 1].onset)
+        gap = gap_end - gap_start
+        if gap < 0.08:
+            continue
+        margin = min(0.04, gap * 0.25)
+        add_zero(gap_start + margin)
+        add_zero(gap_end - margin)
+    add_zero(float(notes[-1].offset) + 0.06)
+
+    ordered = sorted(points.items())
+    if simplify_tolerance_db > 0.0 and len(ordered) > 2:
+        ordered = _rdp_simplify_points(
+            ordered,
+            float(simplify_tolerance_db),
+            pinned_blicks=pinned_blicks,
+        )
+    return [item for blick, val in ordered for item in (int(blick), round(float(val), 3))]
 
 
 def _svp_pitch_transitions(notes: list[Any], tempo: float) -> list[dict[str, float]]:
@@ -223,6 +366,9 @@ def save_svp(
     tempo: float = 120.0,
     language: str = "zh",
     rmvpe_result: RmvpeResult | None = None,
+    waveform: np.ndarray | None = None,
+    sr: int | None = None,
+    transfer_loudness: bool = True,
 ) -> None:
     """Write a Synthesizer V Studio 1.9-compatible project file."""
     filepath = Path(filepath)
@@ -245,7 +391,11 @@ def save_svp(
 
     preset = _LANGUAGE_PRESETS.get((language or "zh").strip().lower(), _LANGUAGE_PRESETS["zh"])
     group_id = _uuid()
-    pitch_delta = {"mode": "linear", "points": _pitch_curve(valid_notes, rmvpe_result, tempo)}
+    pitch_points = _pitch_curve(valid_notes, rmvpe_result, tempo)
+    pitch_delta = {"mode": "linear", "points": pitch_points}
+    loudness_points: list[float] = []
+    if transfer_loudness and pitch_points and waveform is not None and sr is not None and sr > 0:
+        loudness_points = _build_loudness_curve(valid_notes, waveform, int(sr), float(tempo))
     svp_notes = []
     for note in valid_notes:
         onset = _position(note.onset, tempo)
@@ -277,6 +427,8 @@ def save_svp(
         )
     }
     parameters = {**empty_curve_fields, "pitchDelta": pitch_delta}
+    if loudness_points:
+        parameters["loudness"] = {"mode": "linear", "points": loudness_points}
     project = {
         "library": [],
         "renderConfig": {
@@ -332,7 +484,7 @@ def save_svp(
                         "tF0VbrStart": 0.25,
                         "tF0VbrLeft": 0.2,
                         "tF0VbrRight": 0.2,
-                        "dF0Vbr": 1.0,
+                        "dF0Vbr": 0.0 if pitch_points else 1.0,
                         "fF0Vbr": 5.5,
                         "vocalModeInherited": True,
                         "vocalModePreset": "",
