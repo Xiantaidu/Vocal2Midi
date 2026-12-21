@@ -71,3 +71,89 @@ def test_repeated_exact_phrase_advances_with_cursor():
         ["wo", "ai", "ni"], ref_text, ref_pron, hint_start=6
     )
     assert (start2, end2) == (8, 11)
+
+
+class _RecordingMatcher:
+    """Minimal matcher wrapper exposing SequenceAligner and recording cursor hints."""
+
+    def __init__(self, lyric_text_list: list[str], lyric_phonetic_list: list[str]):
+        self.lyric_text_list = lyric_text_list
+        self.lyric_phonetic_list = lyric_phonetic_list
+        self.aligner = SequenceAligner()
+        self.hint_starts: list[int | None] = []
+        self.spans: list[tuple[int | None, int | None]] = []
+
+    def align_lyric_with_asr_span(self, asr_phonetic, lyric_text, lyric_phonetic, hint_start=None):
+        self.hint_starts.append(hint_start)
+        matched_text, matched_pron, start, end, reason = self.aligner.find_best_match_and_return_lyrics(
+            asr_phonetic,
+            lyric_text,
+            lyric_phonetic,
+            hint_start=hint_start,
+        )
+        self.spans.append((start, end))
+        return matched_text, matched_pron, start, end, reason
+
+
+def test_pinyin_asr_process_carries_cursor_across_chunks(tmp_path):
+    from inference.API.lfa_api import process_asr_to_phonemes
+
+    ref_text = list("去相信或忘记") + list("轻声细语越发清晰的回忆我们曾相依")
+    ref_pron = [
+        "qu", "xiang", "xin", "huo", "wang", "ji",
+        "qing", "sheng", "xi", "yu", "yue", "fa", "qing", "xi",
+        "de", "hui", "yi", "wo", "men", "ceng", "xiang", "yi",
+    ]
+    matcher = _RecordingMatcher(ref_text, ref_pron)
+    asr_results = [
+        {"phonemes": ["qing", "sheng", "xi", "yu", "yue", "fa", "qing", "xi", "de", "hui", "yi", "wo", "men", "ceng"]},
+        # ASR heard "xiang yu" instead of "xiang yi"; cursor must keep it at the ending.
+        {"phonemes": ["xiang", "yu"]},
+    ]
+
+    chars_dict, _ = process_asr_to_phonemes(
+        asr_results,
+        [0, 1],
+        tmp_path,
+        language="zh-pinyin",
+        matcher=matcher,
+        lyric_output_mode="pinyin",
+        use_asr_phonemes=True,
+    )
+
+    assert matcher.hint_starts == [None, 20]
+    assert matcher.spans == [(6, 20), (20, 22)]
+    assert chars_dict["chunk_1"] == ["xiang", "yi"]
+    assert (tmp_path / "chunk_1.lab").read_text(encoding="utf-8") == "xiang yi"
+
+
+def test_romaji_asr_process_carries_cursor_across_chunks(tmp_path):
+    from inference.API.lfa_api import process_asr_to_phonemes
+
+    ref_text = list("きみをまつよる") + list("とおいそらへとどく") + list("きみをまつよる")
+    ref_pron = [
+        "ki", "mi", "o", "ma", "tsu", "yo", "ru",
+        "to", "o", "i", "so", "ra", "e", "to", "do", "ku",
+        "ki", "mi", "o", "ma", "tsu", "yo", "ru",
+    ]
+    matcher = _RecordingMatcher(ref_text, ref_pron)
+    asr_results = [
+        {"phonemes": ["ki", "mi", "o", "ma", "tsu", "yo", "ru"]},
+        {"phonemes": ["to", "o", "i", "so", "ra", "e", "to", "do", "ku"]},
+        {"phonemes": ["ki", "mi", "o", "ma", "tsu", "yo", "ru"]},
+    ]
+
+    chars_dict, _ = process_asr_to_phonemes(
+        asr_results,
+        [0, 1, 2],
+        tmp_path,
+        language="ja",
+        matcher=matcher,
+        lyric_output_mode="romaji",
+        use_asr_phonemes=True,
+    )
+
+    assert matcher.hint_starts == [None, 7, 16]
+    assert matcher.spans == [(0, 7), (7, 16), (16, 23)]
+    assert chars_dict["chunk_2"] == ["ki", "mi", "o", "ma", "tsu", "yo", "ru"]
+    assert (tmp_path / "chunk_2.lab").read_text(encoding="utf-8") == "ki mi o ma tsu yo ru"
