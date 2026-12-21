@@ -114,7 +114,13 @@ def _phoneme_tokens_to_romaji_moras(tokens):
     return out
 
 
-def _align_direct_phoneme_moras_with_matcher(language, lyric_output_mode, matcher, romaji_moras):
+def _align_direct_phoneme_moras_with_matcher(
+    language,
+    lyric_output_mode,
+    matcher,
+    romaji_moras,
+    hint_start=None,
+):
     """Try to snap direct phoneme-ASR mora output to the provided reference lyrics."""
     if not matcher or not romaji_moras:
         return None
@@ -124,11 +130,21 @@ def _align_direct_phoneme_moras_with_matcher(language, lyric_output_mode, matche
     if not asr_phonetic:
         return None
 
-    matched_text, matched_phonetic, reason = matcher.align_lyric_with_asr(
-        asr_phonetic=asr_phonetic,
-        lyric_text=matcher.lyric_text_list,
-        lyric_phonetic=matcher.lyric_phonetic_list,
-    )
+    span_fn = getattr(matcher, "align_lyric_with_asr_span", None)
+    if callable(span_fn):
+        matched_text, matched_phonetic, match_start, match_end, reason = span_fn(
+            asr_phonetic=asr_phonetic,
+            lyric_text=matcher.lyric_text_list,
+            lyric_phonetic=matcher.lyric_phonetic_list,
+            hint_start=hint_start,
+        )
+    else:
+        match_start, match_end = None, None
+        matched_text, matched_phonetic, reason = matcher.align_lyric_with_asr(
+            asr_phonetic=asr_phonetic,
+            lyric_text=matcher.lyric_text_list,
+            lyric_phonetic=matcher.lyric_phonetic_list,
+        )
     if not matched_phonetic:
         return None
 
@@ -136,6 +152,8 @@ def _align_direct_phoneme_moras_with_matcher(language, lyric_output_mode, matche
     return {
         "matched_text": matched_text,
         "matched_phonetic": matched_phonetic,
+        "match_start": match_start,
+        "match_end": match_end,
         "reason": reason or "",
         "chars": chars,
     }
@@ -277,6 +295,7 @@ def process_asr_to_phonemes(
 
     chars_dict = {}
     chunk_logs = []
+    lyric_cursor = None
 
     def _extract_text(res):
         if res is None:
@@ -339,8 +358,12 @@ def process_asr_to_phonemes(
                 lyric_output_mode,
                 matcher,
                 romaji_moras,
+                hint_start=lyric_cursor,
             )
             if matched_direct:
+                match_end = matched_direct.get("match_end")
+                if match_end is not None and match_end > 0:
+                    lyric_cursor = int(match_end)
                 pinyin_str = matched_direct["matched_phonetic"]
                 chars = matched_direct["chars"]
                 matched_lyric_text = matched_direct["matched_text"]
@@ -364,13 +387,16 @@ def process_asr_to_phonemes(
         elif matcher:
             asr_text_list, asr_phonetic_list = matcher.process_asr_content(text)
             if asr_phonetic_list:
-                matched_text, matched_phonetic, reason = matcher.align_lyric_with_asr(
+                matched_text, matched_phonetic, match_start, match_end, reason = matcher.align_lyric_with_asr_span(
                     asr_phonetic=asr_phonetic_list,
                     lyric_text=matcher.lyric_text_list,
-                    lyric_phonetic=matcher.lyric_phonetic_list
+                    lyric_phonetic=matcher.lyric_phonetic_list,
+                    hint_start=lyric_cursor,
                 )
                 match_reason = reason or ""
                 if matched_phonetic:
+                    if match_end is not None and match_end > 0:
+                        lyric_cursor = int(match_end)
                     pinyin_str = matched_phonetic
                     chars = _select_matched_display_tokens(language, lyric_output_mode, matched_text, matched_phonetic)
                     matched_lyric_text = matched_text
