@@ -39,7 +39,7 @@ OPTIONAL_APP_FILES = [
 ]
 
 MODEL_SPECS: dict[str, tuple[str, str]] = {
-    "game": ("models/GAME-1.0.3-medium-onnx", "dir"),
+    "game": ("models/GAME-1.0-medium-ggml", "dir"),
     "hfa": ("models/1218_hfa_model_new_dict", "dir"),
     "qwen": ("models/Qwen3-ASR-1.7B-dml", "dir"),
     "romaji": ("models/romajiASR", "dir"),
@@ -121,6 +121,58 @@ def looks_like_conda_env(path: Path) -> bool:
 def ensure_exists(path: Path, label: str) -> None:
     if not path.exists():
         raise FileNotFoundError(f"{label} not found: {path}")
+
+
+def validate_model_source(model_name: str, source: Path) -> None:
+    """Validate a model payload against the Windows portable target."""
+    ensure_exists(source, f"Model asset '{source}'")
+    if model_name != "game":
+        return
+    executable = source / "game_ggml_cli.exe"
+    required = (
+        "game_ggml_cli.exe",
+        "config.json",
+        "ggml-base.dll",
+        "ggml-cpu.dll",
+        "ggml-vulkan.dll",
+        "ggml.dll",
+    )
+    missing = [name for name in required if not (source / name).is_file()]
+    ggufs = sorted(source.glob("*.gguf"))
+    if not (source / "game_medium.gguf").is_file():
+        if not ggufs:
+            missing.append("game_medium.gguf")
+        elif len(ggufs) > 1:
+            raise ValueError(
+                f"Multiple GAME gguf models found in {source}; keep one model or name it game_medium.gguf."
+            )
+    if missing:
+        raise FileNotFoundError(
+            f"GAME ggml runtime is incomplete for the Windows portable bundle: {source} "
+            f"(missing {', '.join(missing)}). Run scripts/download_game_runtime.py on Windows "
+            "or use the windows-x64-vulkan package."
+        )
+    with executable.open("rb") as handle:
+        if handle.read(2) != b"MZ":
+            raise ValueError(f"GAME ggml CLI is not a Windows executable: {executable}")
+    manifest = source / "oudep.yaml"
+    if not manifest.is_file():
+        raise FileNotFoundError(
+            f"GAME ggml runtime manifest is missing: {manifest}; use the full-precision "
+            "windows-x64-vulkan package from scripts/download_game_runtime.py."
+        )
+    text = manifest.read_text(encoding="utf-8", errors="replace")
+    if "Q8" in text or "full FP32" not in text:
+        raise ValueError("The Windows portable bundle requires the full-precision (non-Q8) GAME ggml runtime.")
+    if "windows-x64-vulkan" not in text:
+        raise ValueError("The Windows portable bundle requires the windows-x64-vulkan GAME ggml runtime.")
+
+
+def validate_selected_models(selected_models: list[str]) -> None:
+    """Check every selected payload before touching an existing bundle."""
+    for model_name in selected_models:
+        rel_path, _kind = MODEL_SPECS[model_name]
+        validate_model_source(model_name, PROJECT_ROOT / rel_path)
 
 
 def should_skip(path: Path, exclude_names: set[str], exclude_suffixes: set[str]) -> bool:
@@ -232,7 +284,11 @@ def copy_app_files(output_dir: Path) -> None:
 
 def copy_models(output_dir: Path, selected_models: list[str]) -> None:
     for item in get_model_copy_plan(selected_models):
-        ensure_exists(item.source, f"Model asset '{item.source}'")
+        model_name = next(
+            name for name, (rel_path, _kind) in MODEL_SPECS.items()
+            if PROJECT_ROOT / rel_path == item.source
+        )
+        validate_model_source(model_name, item.source)
         rel_target = item.target.relative_to(PROJECT_ROOT)
         final_target = output_dir / rel_target
         if item.kind == "dir":
@@ -242,6 +298,10 @@ def copy_models(output_dir: Path, selected_models: list[str]) -> None:
                 exclude_names=APP_EXCLUDE_NAMES,
                 exclude_suffixes=APP_EXCLUDE_SUFFIXES,
             )
+            if model_name == "game":
+                # Re-check the staged copy: the shared source directory could
+                # have changed between validation and the copy walk.
+                validate_model_source("game", final_target)
         else:
             final_target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(item.source, final_target)
@@ -343,6 +403,9 @@ def main() -> None:
     output_dir = args.output_dir.resolve()
     runtime_src = args.python_dir.resolve()
 
+    # Validate before cleaning or overwriting an existing (possibly working)
+    # portable bundle: a failed build must not leave it half-upgraded.
+    validate_selected_models(args.models)
     if args.clean and output_dir.exists():
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)

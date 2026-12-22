@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from inference import device_utils
-from inference.game import onnx_runtime as game_onnx_runtime
 from inference.HubertFA import onnx_infer
 from inference.romaji_asr import common as romaji_common
 
@@ -72,31 +70,6 @@ def test_default_runtime_device_is_cpu_off_windows(monkeypatch):
 
 def test_metal_runtime_device_is_preserved():
     assert device_utils.normalize_runtime_device("metal") == "metal"
-
-
-def test_game_uses_cpu_provider_when_requested(monkeypatch, tmp_path: Path):
-    fake_ort = _FakeOrt(["DmlExecutionProvider", "CPUExecutionProvider"])
-    monkeypatch.setattr(game_onnx_runtime, "ort", fake_ort)
-    monkeypatch.setattr(
-        game_onnx_runtime,
-        "resolve_onnx_providers",
-        lambda device, *, label="GAME ONNX": ("cpu", ["CPUExecutionProvider"]),
-    )
-
-    model_dir = tmp_path / "game"
-    model_dir.mkdir()
-    (model_dir / "config.json").write_text(
-        json.dumps({"samplerate": 16000, "timestep": 0.01, "loop": True, "languages": {"ja": 0}}),
-        encoding="utf-8",
-    )
-    for filename in ["encoder.onnx", "segmenter.onnx", "estimator.onnx", "dur2bd.onnx", "bd2dur.onnx"]:
-        (model_dir / filename).write_bytes(b"fake")
-
-    model = game_onnx_runtime.GameOnnxModel(model_dir, requested_device="cpu")
-
-    assert model.provider_name == "cpu"
-    assert fake_ort.session_calls
-    assert all(call["providers"] == ["CPUExecutionProvider"] for call in fake_ort.session_calls)
 
 
 def test_hubertfa_helper_session_uses_cpu_provider_when_requested(monkeypatch, tmp_path: Path):

@@ -51,7 +51,7 @@ The current runtime split is:
 - Qwen3-ASR decoder path: `llama.cpp` on Metal (Apple Silicon), Vulkan, or CPU
 - Romaji ASR: ONNX Runtime
 - HubertFA: ONNX Runtime
-- GAME: ONNX Runtime
+- GAME: native `game.cpp` (ggml; Vulkan on Windows/Linux, Metal on macOS)
 - RMVPE: ONNX Runtime
 
 Device normalization is centralized in `inference/device_utils.py`.
@@ -140,7 +140,7 @@ Responsibilities:
 
 Responsibilities:
 
-- load the GAME ONNX model set
+- start the GAME ggml runtime (`game_ggml_cli serve`) with its GGUF model
 - run note extraction from the audio alone (one note list per chunk)
 - per-chunk helpers for the vowel-boundary rules the lyric mapping reuses
 

@@ -194,7 +194,7 @@ def test_load_settings_defaults_reads_and_converts(monkeypatch):
     assert defaults["round_pitch"] is False
     assert defaults["output_dir"] == "z:/custom_out"
     assert defaults["lyric_output_mode_ja"] == "kana"
-    assert defaults["game_model"] == "models/GAME-1.0.3-medium-onnx"
+    assert defaults["game_model"] == "models/GAME-1.0-medium-ggml"
 
 
 def test_build_config_maps_fields(tmp_path, defaults):
@@ -229,12 +229,30 @@ def _patch_batch_run(monkeypatch, fake_run):
         return ([{"offset": 0.0, "waveform": [0.0]}], None)
 
     monkeypatch.setattr("inference.pipeline.auto_lyric_hybrid.pipeline_stage_slicing", fake_stage)
-    for name in ("pipeline_stage_game", "pipeline_stage_export", "prepare_lyric_matcher", "read_chunk_audio", "release_chunk_audio"):
+    for name in (
+        "pipeline_stage_game",
+        "pipeline_stage_legacy_game",
+        "pipeline_stage_export",
+        "prepare_lyric_matcher",
+        "read_chunk_audio",
+        "release_chunk_audio",
+    ):
         monkeypatch.setattr(f"inference.pipeline.auto_lyric_hybrid.{name}", MagicMock())
     monkeypatch.setattr("inference.API.game_api.release_game_models", MagicMock())
     monkeypatch.setattr("inference.pipeline.auto_lyric_hybrid.clear_rmvpe_cache", MagicMock())
     monkeypatch.setattr(batch, "_free_memory", lambda: None)
     return fake_stage
+
+
+def _dummy_model_args(tmp_path) -> list[str]:
+    """Existing model directories for the validation gate (stages are mocked)."""
+    model_dir = tmp_path / "models"
+    model_dir.mkdir(exist_ok=True)
+    return [
+        "--game-model", str(model_dir),
+        "--tifa-model", str(model_dir),
+        "--asr-model", str(model_dir),
+    ]
 
 
 def test_main_batch_runs_shares_session_and_reports_failures(monkeypatch, tmp_path, defaults):
@@ -255,7 +273,8 @@ def test_main_batch_runs_shares_session_and_reports_failures(monkeypatch, tmp_pa
     )
 
     exit_code = auto_lyric_cli.main(
-        [str(tmp_path / "good.wav"), str(tmp_path / "bad.wav"), "-o", str(tmp_path / "out")]
+        [str(tmp_path / "good.wav"), str(tmp_path / "bad.wav"), "-o", str(tmp_path / "out"),
+         *_dummy_model_args(tmp_path)]
     )
 
     assert exit_code == 1
@@ -271,7 +290,9 @@ def test_main_success_returns_zero(monkeypatch, tmp_path, defaults):
     opened = MagicMock(side_effect=lambda: session)
     monkeypatch.setattr("application.pipeline.open_asr_session", opened)
 
-    exit_code = auto_lyric_cli.main([str(tmp_path / "ok.wav"), "-o", str(tmp_path / "out")])
+    exit_code = auto_lyric_cli.main(
+        [str(tmp_path / "ok.wav"), "-o", str(tmp_path / "out"), *_dummy_model_args(tmp_path)]
+    )
 
     assert exit_code == 0
     assert opened.call_count == 1
@@ -292,7 +313,8 @@ def test_main_cancelled_returns_130(monkeypatch, tmp_path, defaults):
     )
 
     exit_code = auto_lyric_cli.main(
-        [str(tmp_path / "a.wav"), str(tmp_path / "b.wav"), "-o", str(tmp_path / "out")]
+        [str(tmp_path / "a.wav"), str(tmp_path / "b.wav"), "-o", str(tmp_path / "out"),
+         *_dummy_model_args(tmp_path)]
     )
 
     assert exit_code == 130

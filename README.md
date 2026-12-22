@@ -8,10 +8,13 @@
 
 Vocal2Midi is a desktop tool and inference pipeline for turning vocal audio into lyric-aligned MIDI, USTX, VSQX, and editing artifacts, driven by a Fluent GUI shell on Windows.
 
-The current runtime is **ONNX-first**:
+The current runtime is hybrid:
 
+- **GAME note extraction** is the native C++ [`game.cpp`](https://github.com/KakaruHayate/game.cpp)
+  engine (`game_ggml_cli`, Vulkan on Windows/Linux, Metal on macOS, full FP32 GGUF weights).
 - `llama.cpp` is used for the Qwen decoder on CPU.
-- ONNX models default to **DirectML** acceleration and fall back to **CPU** when DirectML is unavailable.
+- The remaining ASR / alignment / RMVPE stages use ONNX models, default to **DirectML**
+  acceleration and fall back to **CPU** when DirectML is unavailable.
 - The main user-facing entrypoint is the Fluent GUI in [`app_fluent.py`](app_fluent.py).
 
 ## Highlights
@@ -25,7 +28,7 @@ The current runtime is **ONNX-first**:
 - Modern Fluent GUI workflow with multi-file batch mode and live dark/light theming
 - Headless batch CLI [`auto_lyric_cli.py`](scripts/auto_lyric_cli.py) and folder slicing CLI [`slice_asr_cli.py`](scripts/slice_asr_cli.py)
 - Portable-folder packaging flow for Windows distribution
-- ONNX-based inference stack for ASR, alignment, note extraction, and RMVPE
+- Hybrid inference stack: native game.cpp (ggml) for note extraction, ONNX Runtime for ASR, alignment, and RMVPE
 
 ## What Vocal2Midi Does
 
@@ -66,7 +69,7 @@ directly.
 | kashi-g2p | ONNX Runtime | `inference/kashi_g2p_ja/` |
 | TiFA | ONNX Runtime | `inference/TiFA/` |
 | HubertFA | ONNX Runtime | `inference/HubertFA/` |
-| GAME | ONNX Runtime | `inference/game/` |
+| GAME | game.cpp (ggml; Vulkan on Windows/Linux, Metal on macOS; full FP32, non-Q8) | `inference/game/` |
 | RMVPE | ONNX Runtime | `inference/API/rmvpe_api.py` |
 | Device normalization | DirectML / CPU helpers | `inference/device_utils.py` |
 
@@ -110,7 +113,7 @@ By default, the GUI expects models in these locations:
 
 | Component | Default path |
 | --- | --- |
-| GAME | `models/GAME-1.0.3-medium-onnx` |
+| GAME | `models/GAME-1.0-medium-ggml` |
 | TiFA default aligner | `models/tifa-1.0-onnx` |
 | HubertFA | `models/1218_hfa_model_new_dict` |
 | Qwen3-ASR | `models/Qwen3-ASR-1.7B-dml` |
@@ -120,6 +123,25 @@ By default, the GUI expects models in these locations:
 | RMVPE | `models/RMVPE` |
 
 You can change these paths in the GUI settings panel.
+
+The GAME default path holds the native game.cpp runtime instead of ONNX
+sessions. Download the matching **full-precision (non-Q8)** package for this
+platform into it:
+
+```bash
+python scripts/download_game_runtime.py
+```
+
+The helper selects `windows-x64-vulkan`, `linux-x64-vulkan`,
+`macos-arm64-metal`, or `macos-x64-metal` from the
+[game.cpp releases](https://github.com/KakaruHayate/game.cpp/releases) and
+extracts `game_ggml_cli`, the GGML shared libraries, `game_medium.gguf`,
+`config.json`, and (on macOS) `default.metallib`.
+
+> **Trust boundary:** the GAME model directory is a native runtime directory:
+> Vocal2Midi launches the `game_ggml_cli` executable found there (the
+> executable can be overridden explicitly with `V2M_GAME_GGML_CLI`). Only use
+> the SHA-256 verified downloader output or a game.cpp package/build you trust.
 
 ### 3. Launch the GUI
 
@@ -221,6 +243,9 @@ Notes:
 - `dml` is the default device on Windows with DirectML GPU acceleration
 - if DirectML is unavailable, ONNX Runtime automatically falls back to CPU
 - legacy device values such as `cuda` are normalized to `dml`
+- GAME does not use the ONNX provider selection: game.cpp picks its compiled
+  Vulkan (Windows/Linux) or Metal (macOS) backend automatically and falls back
+  to its CPU backend only when no GPU backend is available
 
 ## Slicing
 

@@ -12,7 +12,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from inference.io.note_io import NoteInfo, pad_1d_arrays
 from inference.game.alignment_utils import align_notes_to_words
-from inference.game.onnx_runtime import GameOnnxModel
+from inference.game.ggml_runtime import GameGgmlModel
 import logging
 
 logger = logging.getLogger(__name__)
@@ -36,7 +36,7 @@ def _normalize_ts(ts) -> list[float]:
     return [float(t) for t in ts]
 
 
-def _resolve_game_language_id(game_model: GameOnnxModel, language: str | None = None) -> int:
+def _resolve_game_language_id(game_model: GameGgmlModel, language: str | None = None) -> int:
     # The GAME model config carries a language id map (en/ja/yue/zh), but it is
     # intentionally NOT used: GAME runs language-neutral.
     del game_model, language
@@ -170,14 +170,16 @@ def _extract_vowel_boundaries_english(result_word, original_chars: list[str]):
     return word_durs, word_vuvs, lyrics
 
 
-_GAME_MODEL_CACHE: dict[tuple[str, str], GameOnnxModel] = {}
+_GAME_MODEL_CACHE: dict[tuple[str, str], GameGgmlModel] = {}
 
 
 def load_game_model(model_dir: str, device=None, use_cache: bool = True):
-    """Load the GAME ONNX model suite.
+    """Load the native game.cpp (GAME-ggml) runtime.
 
-    Cached in-process: recreating the DirectML session per song corrupts
-    onnxruntime's DML state and access-violates the process on the next song.
+    Cached in-process: the long-lived ``game_ggml_cli serve`` process keeps
+    the GGUF weights resident (Vulkan on Windows/Linux, Metal on macOS) across
+    songs.  ``device`` is still part of the cache key for API compatibility;
+    the native runtime selects the best backend it was built with.
     """
     resolved = str(pathlib.Path(model_dir))
     key = (resolved, str(device or "").strip().lower() or "auto")
@@ -187,16 +189,19 @@ def load_game_model(model_dir: str, device=None, use_cache: bool = True):
             logger.info(f"Reusing cached GAME model from '{resolved}'.")
             return cached
 
-    logger.info(f"Loading GAME ONNX model from '{model_dir}'...")
+    logger.info(f"Loading GAME ggml runtime from '{model_dir}'...")
     try:
-        model = GameOnnxModel(pathlib.Path(model_dir), requested_device=device)
+        model = GameGgmlModel(pathlib.Path(model_dir), requested_device=device)
     except Exception as e:
         raise RuntimeError(
-            f"Error loading GAME ONNX model: {e}\n"
-            "Please ensure the GAME ONNX model directory and its contents are correct."
+            f"Error loading GAME ggml runtime: {e}\n"
+            "Please ensure the GAME ggml directory contains game_ggml_cli, "
+            "game_medium.gguf and config.json. Run "
+            "`python scripts/download_game_runtime.py` to fetch the "
+            "full-precision (non-Q8) Vulkan/Metal package."
         )
 
-    logger.info(f"GAME ONNX model loaded successfully with provider: {model.provider_name}.")
+    logger.info(f"GAME ggml runtime loaded successfully with provider: {model.provider_name}.")
     if use_cache:
         _GAME_MODEL_CACHE[key] = model
     return model
@@ -308,7 +313,7 @@ def extract_vowel_boundaries(result_word, original_chars: list[str], language: s
 
 def _run_game_inference_batch(
     *,
-    game_model: GameOnnxModel,
+    game_model: GameGgmlModel,
     waveforms_np: list[np.ndarray],
     waveform_durations_np: list[float],
     known_durations_np: list[np.ndarray] | None,
@@ -354,7 +359,7 @@ def extract_chunk_notes(
     onsets and empty lyrics; lyrics are mapped onto these notes afterwards, so
     alignment errors can no longer bend the transcribed melody.
     """
-    logger.info("[Hybrid Pipeline] Extracting notes with GAME ONNX...")
+    logger.info("[Hybrid Pipeline] Extracting notes with GAME ggml...")
 
     chunk_notes = [[] for _ in chunks]
     batch_infos = []
@@ -392,7 +397,7 @@ def extract_chunk_notes(
                 language=language,
             )
         except Exception:
-            logger.error("Error during GAME ONNX inference batch:", exc_info=True)
+            logger.error("Error during GAME ggml inference batch:", exc_info=True)
             raise
 
         for result, info in zip(batch_results, batch):
@@ -442,7 +447,7 @@ def extract_pitches_and_align(
     produced a usable lyric-constrained result. Callers can run the ordinary
     pitch-only extraction for the remaining chunks.
     """
-    logger.info("[Hybrid Pipeline] Extracting lyric-constrained pitches with GAME ONNX...")
+    logger.info("[Hybrid Pipeline] Extracting lyric-constrained pitches with GAME ggml...")
     sustain_lyric = "-"
     batch_infos = []
     processed_chunk_indices = set()
@@ -494,7 +499,7 @@ def extract_pitches_and_align(
                 language=language,
             )
         except Exception:
-            logger.error("Error during lyric-constrained GAME ONNX inference batch:", exc_info=True)
+            logger.error("Error during lyric-constrained GAME ggml inference batch:", exc_info=True)
             raise
 
         for result, item in zip(batch_results, batch):

@@ -13,6 +13,7 @@ if str(ROOT_DIR) not in sys.path:
 # Tiny dependency-free module, so importing it eagerly keeps startup cheap
 # while the heavy pipeline modules stay lazy.
 from application.exceptions import CancellationError, Vocal2MidiError  # noqa: E402
+from inference.game.runtime_layout import is_stale_legacy_game_default  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +38,7 @@ QUANT_MODE_CHOICES = ("smart", "simple")
 # Same fallbacks the GUI pages use; only used when the settings store does
 # not carry the key yet.
 FALLBACK_DEFAULTS = {
-    "game_model": "models/GAME-1.0.3-medium-onnx",
+    "game_model": "models/GAME-1.0-medium-ggml",
     "hfa_model": "models/1218_hfa_model_new_dict",
     "tifa_model": "models/tifa-1.0-onnx",
     "asr_model": "models/Qwen3-ASR-1.7B-dml",
@@ -114,6 +115,10 @@ def _load_settings_defaults() -> dict:
             "pitch_format",
         ):
             defaults[key] = str(settings.value(key, defaults[key]) or defaults[key])
+        if is_stale_legacy_game_default(defaults["game_model"], ROOT_DIR):
+            # Migrate only the real ONNX-era default (and never a custom path
+            # that already holds a native runtime).
+            defaults["game_model"] = FALLBACK_DEFAULTS["game_model"]
         for key in ("batch_size", "nsteps"):
             defaults[key] = _as_int(settings.value(key, defaults[key]), defaults[key])
         for key in ("asr_batch_size",):
@@ -193,7 +198,9 @@ def build_argparser(defaults: dict) -> argparse.ArgumentParser:
     parser.add_argument("--formats", nargs="+", choices=EXPORT_FORMAT_CHOICES, default=["mid"],
                         help="Output formats (default: mid)")
     parser.add_argument("--device", choices=list(device_utils.RUNTIME_DEVICE_CHOICES),
-                        default=device_utils.default_runtime_device(), help="Runtime device")
+                        default=device_utils.default_runtime_device(),
+                        help="Runtime device for the ONNX stages and the GGUF Qwen CPU decoder "
+                             "(GAME uses its compiled Vulkan/Metal backend)")
     parser.add_argument("--batch-size", type=int, default=defaults["batch_size"], help="GAME batch size")
     parser.add_argument("--asr-batch-size", type=int, default=defaults["asr_batch_size"], help="ASR batch size")
     parser.add_argument("--t0", type=float, default=defaults["t0"], help="D3PM starting t0")
@@ -208,7 +215,7 @@ def build_argparser(defaults: dict) -> argparse.ArgumentParser:
     parser.add_argument("--seg-threshold", type=float, default=defaults["seg_threshold"], help="Decode threshold")
     parser.add_argument("--seg-radius", type=float, default=defaults["seg_radius"], help="Decode radius (s)")
     parser.add_argument("--est-threshold", type=float, default=defaults["est_threshold"], help="Note existence threshold")
-    parser.add_argument("--game-model", default=defaults["game_model"], help="GAME ONNX model directory")
+    parser.add_argument("--game-model", default=defaults["game_model"], help="GAME ggml runtime directory")
     parser.add_argument("--hfa-model", default=defaults["hfa_model"], help="HubertFA ONNX model directory")
     parser.add_argument("--tifa-model", default=defaults["tifa_model"], help="TiFA ONNX model directory")
     parser.add_argument("--kashi-g2p-model", default=defaults["kashi_g2p_model"], help="kashi-g2p ONNX model directory")
