@@ -14,6 +14,7 @@ from gui.fluent_compat import (
     SubtitleLabel,
 )
 from gui.i18n import tr
+from inference.game.runtime_layout import is_stale_legacy_game_default
 
 MODEL_ROWS = [
     ("game_model", "game_path"),
@@ -52,7 +53,7 @@ class ModelConfigInterface(ScrollArea):
         self._tr_bindings: list = []
 
         self.default_values = {
-            "game_model": "models/GAME-1.0.3-medium-onnx",
+            "game_model": "models/GAME-1.0-medium-ggml",
             "hfa_model": "models/1218_hfa_model_new_dict",
             "tifa_model": "models/tifa-1.0-onnx",
             "kashi_g2p_model": "models/kashi-g2p-onnx",
@@ -216,6 +217,15 @@ class ModelConfigInterface(ScrollArea):
                     break
         raw_value = self.settings.value(key, fallback_relative)
         value = str(raw_value) if raw_value is not None else fallback_relative
+        migrated = False
+        if key == "game_model" and is_stale_legacy_game_default(value, self.project_root):
+            # GAME switched from the ONNX model suite to the native game.cpp
+            # runtime (GGUF).  Migrate only the real old default, and never
+            # rewrite a custom path that already holds a native runtime.
+            value = fallback_relative
+            # Keep the saved ONNX-era value for an older GUI/CLI rollback;
+            # this run uses the native default in its edit field.
+            migrated = True
         if key == "kashi_g2p_model" and ("ja_g2p" in value) and (self.project_root / "models" / "kashi-g2p-onnx").exists():
             value = fallback_relative
             self.settings.setValue(key, value)
@@ -227,7 +237,8 @@ class ModelConfigInterface(ScrollArea):
                 # Path outside the project (e.g. models on another drive):
                 # keep the user's absolute path; never silently reset it.
                 value = str(p.resolve())
-        self.settings.setValue(key, value)
+        if not migrated:
+            self.settings.setValue(key, value)
         return value
 
     def _browse_dir(self, line_edit):

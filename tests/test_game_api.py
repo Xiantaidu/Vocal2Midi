@@ -193,9 +193,9 @@ def test_en_singable_phones_reject_consonant_v_names():
 
 
 def test_load_game_model_reuses_cached_session(monkeypatch, tmp_path):
-    """The GAME model is cached per (path, device) and reused across runs:
-    per-song DirectML session teardown access-violates onnxruntime on the
-    next song, so the loader must not rebuild the session."""
+    """The GAME runtime is cached per (path, device) and reused across runs:
+    rebuilding the native server (and re-loading its GGUF weights onto the
+    Vulkan/Metal device) for every song is expensive."""
     from inference.API import game_api
 
     constructions = []
@@ -205,7 +205,7 @@ def test_load_game_model_reuses_cached_session(monkeypatch, tmp_path):
             constructions.append((str(path), requested_device))
             self.provider_name = "CPUExecutionProvider"
 
-    monkeypatch.setattr(game_api, "GameOnnxModel", _FakeGameModel)
+    monkeypatch.setattr(game_api, "GameGgmlModel", _FakeGameModel)
     game_api._GAME_MODEL_CACHE.clear()
     try:
         first = game_api.load_game_model(str(tmp_path), device="cpu")
@@ -236,5 +236,4 @@ def test_extract_vowel_boundaries_mandarin_pinyin_not_overridden_by_hanzi():
     ]
     _, _, lyrics = extract_vowel_boundaries(words, ["leng", "feng"], language="zh")
     assert lyrics == ["", "leng", "feng"]
-
 

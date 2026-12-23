@@ -126,7 +126,7 @@ use is not loaded and its model path is not required.
 
 | Option | Description |
 |---|---|
-| `--device {dml,cpu,cuda,metal}` | Runtime device. Default: auto-detected. |
+| `--device {dml,cpu,cuda,metal}` | Runtime device for the ONNX stages and, with a GGUF Qwen model on Windows/Linux, the CPU llama.cpp decoder (GAME uses its compiled Vulkan/Metal backend). Default: auto-detected. |
 | `--batch-size` | GAME inference batch size. |
 | `--asr-batch-size` | ASR chunk batch size. |
 
@@ -148,7 +148,7 @@ is respawned automatically.
 
 | Option | Default (GUI setting) |
 |---|---|
-| `--game-model` | `models/GAME-1.0.3-medium-onnx` |
+| `--game-model` | `models/GAME-1.0-medium-ggml` |
 | `--hfa-model` | `models/1218_hfa_model_new_dict` |
 | `--tifa-model` | `models/tifa-1.0-onnx` |
 | `--asr-model` | `models/Qwen3-ASR-1.7B-dml` |

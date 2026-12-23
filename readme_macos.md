@@ -7,9 +7,9 @@
 </p>
 
 macOS setup guide for Vocal2Midi. It runs the same inference pipeline and GUI
-workflow as Windows, but two components must be prepared locally: the
-**llama.cpp runtime** and **ffmpeg**. Both are platform binaries and are not
-shipped in the repository.
+workflow as Windows, but a few components must be prepared locally: the
+**llama.cpp runtime**, **ffmpeg**, and the **GAME ggml runtime**. All are
+platform binaries and are not shipped in the repository.
 
 > The `ffmpeg.exe` at the repository root is the Windows build and cannot run
 > on macOS.
@@ -19,7 +19,9 @@ shipped in the repository.
 - Same hybrid pipeline, model settings, and export formats as the Windows build
 - Native Qt window shell launched from `run_mac.command`, or a local `.app` built with `scripts/build_macos_app.py`
 - Qwen3-ASR decoder backed by a locally built `llama.cpp`, on Metal or CPU
-- ONNX stages run on the CPU execution provider
+- GAME note extraction uses the native game.cpp Metal backend with full FP32
+  (non-Q8) GGUF weights
+- The remaining ONNX stages run on the CPU execution provider
 - One non-invasive build script that compiles `llama.cpp` and installs it into `inference/qwen3asr_dml/bin/`
 
 ## Requirements
@@ -85,7 +87,7 @@ See [ffmpeg](#ffmpeg) for the alternatives when Homebrew is unavailable.
 
 | Component | Default path |
 | --- | --- |
-| GAME | `models/GAME-1.0.3-medium-onnx` |
+| GAME | `models/GAME-1.0-medium-ggml` |
 | TiFA default aligner | `models/tifa-1.0-onnx` |
 | HubertFA | `models/1218_hfa_model_new_dict` |
 | Qwen3-ASR | `models/Qwen3-ASR-1.7B-dml` |
@@ -95,6 +97,19 @@ See [ffmpeg](#ffmpeg) for the alternatives when Homebrew is unavailable.
 | RMVPE | `models/RMVPE` |
 
 Paths can be changed in the GUI model settings page.
+
+The GAME default path holds the native game.cpp runtime. Download the
+**macOS Metal, full-precision (non-Q8)** package for this Mac:
+
+```bash
+.venv/bin/python scripts/download_game_runtime.py
+```
+
+The script selects `macos-arm64-metal` on Apple Silicon or `macos-x64-metal`
+on Intel, extracts `game_ggml_cli`, its `*.dylib` files, `game_medium.gguf`,
+`config.json`, and `default.metallib`, and restores the executable bit that
+the zip archive loses. game.cpp then loads models with its Metal backend
+(falling back to its CPU backend only when Metal is unavailable).
 
 ### 6. Launch
 
