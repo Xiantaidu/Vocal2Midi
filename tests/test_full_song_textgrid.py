@@ -61,3 +61,24 @@ def test_full_song_textgrid_restores_slice_offsets_and_keeps_cut_silence_blank(t
         (4.4, 5.0, "e"),
         (5.0, 7.0, ""),
     ]
+
+
+def test_full_song_textgrid_accepts_layout_only_chunks_with_num_samples(tmp_path):
+    """Batch slicing strips chunk audio and leaves only num_samples in the layout."""
+    chunks = [{"offset": 1.0, "waveform": None, "num_samples": 200}]
+    predictions = {
+        "chunk_0": (
+            tmp_path / "chunk_0.wav",
+            2.0,
+            [Word(0.2, 1.2, "歌词一", [Phone(0.2, 0.6, "a"), Phone(0.6, 1.2, "i")])],
+        ),
+    }
+    output = tmp_path / "song.TextGrid"
+
+    save_full_song_textgrid(predictions, chunks, 7.0, output, sample_rate=100)
+
+    grid = textgrid.TextGrid.fromFile(str(output))
+    words = [(i.minTime, i.maxTime, i.mark) for i in grid.getFirst("words") if i.mark]
+    phones = [(i.minTime, i.maxTime, i.mark) for i in grid.getFirst("phones") if i.mark]
+    assert words == [(1.2, 2.2, "歌词一")]
+    assert phones == [(1.2, 1.6, "a"), (1.6, 2.2, "i")]

@@ -23,6 +23,17 @@ def _chunk_index(stem) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _chunk_sample_count(chunk: dict) -> int:
+    """Samples in a chunk, including layouts whose audio was stripped."""
+    stored = chunk.get("num_samples")
+    if stored is not None:
+        return int(stored)
+    waveform = chunk.get("waveform")
+    if waveform is None:
+        raise ValueError("chunk carries neither audio nor a stored sample count")
+    return len(waveform)
+
+
 def save_textgrids(
     predictions,
     output_dir: pathlib.Path,
@@ -92,7 +103,7 @@ def save_full_song_textgrid(
         if words is None:
             continue
         offset = float(chunk["offset"])
-        duration = len(chunk["waveform"]) / sample_rate
+        duration = _chunk_sample_count(chunk) / sample_rate
         chunk_end = min(float(total_duration), offset + duration)
         for word in words:
             start = max(offset, offset + float(word.start))
