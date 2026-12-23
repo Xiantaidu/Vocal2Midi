@@ -3,19 +3,12 @@
 <img src="icon.png" width="72" alt="Vocal2Midi" />
 
 <p>
-  <a href="https://github.com/Xiantaidu/Vocal2Midi"><img src="https://img.shields.io/badge/version-v2.0.0-blue.svg?style=flat-square" alt="Version"></a> <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-3776AB.svg?style=flat-square&logo=python&logoColor=white" alt="Python"></a> <a href="#runtime-device-rules"><img src="https://img.shields.io/badge/platform-Windows-0078D6.svg?style=flat-square" alt="Platform"></a> <a href="#runtime-device-rules"><img src="https://img.shields.io/badge/acceleration-dml%20%7C%20cpu-success.svg?style=flat-square" alt="Acceleration"></a> <a href="#gui-workflow"><img src="https://img.shields.io/badge/UI-PySide6%20%7C%20Fluent%20Design-005FB8.svg?style=flat-square&logo=qt&logoColor=white" alt="UI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-yellow.svg?style=flat-square" alt="License"></a>
+  <a href="https://github.com/Xiantaidu/Vocal2Midi"><img src="https://img.shields.io/badge/version-v2.0.0-blue.svg?style=flat-square" alt="Version"></a> <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%20--%203.12-3776AB.svg?style=flat-square&logo=python&logoColor=white" alt="Python"></a> <a href="#runtime-device-rules"><img src="https://img.shields.io/badge/platform-Windows-0078D6.svg?style=flat-square" alt="Platform"></a> <a href="#runtime-device-rules"><img src="https://img.shields.io/badge/accel-DML%2FCPU-success.svg?style=flat-square" alt="Acceleration"></a> <a href="#gui-workflow"><img src="https://img.shields.io/badge/UI-PySide6-005FB8.svg?style=flat-square&logo=qt&logoColor=white" alt="UI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-yellow.svg?style=flat-square" alt="License"></a>
 </p>
 
+[简体中文](readme_zh.md)
+
 Vocal2Midi is a desktop tool and inference pipeline for turning vocal audio into lyric-aligned MIDI, USTX, VSQX, and editing artifacts, driven by a Fluent GUI shell on Windows.
-
-The current runtime is hybrid:
-
-- **GAME note extraction** is the native C++ [`game.cpp`](https://github.com/KakaruHayate/game.cpp)
-  engine (`game_ggml_cli`, Vulkan on Windows/Linux, Metal on macOS, full FP32 GGUF weights).
-- `llama.cpp` is used for the Qwen decoder on CPU.
-- The remaining ASR / alignment / RMVPE stages use ONNX models, default to **DirectML**
-  acceleration and fall back to **CPU** when DirectML is unavailable.
-- The main user-facing entrypoint is the Fluent GUI in [`app_fluent.py`](app_fluent.py).
 
 ## Highlights
 
@@ -28,7 +21,7 @@ The current runtime is hybrid:
 - Modern Fluent GUI workflow with multi-file batch mode and live dark/light theming
 - Headless batch CLI [`auto_lyric_cli.py`](scripts/auto_lyric_cli.py) and folder slicing CLI [`slice_asr_cli.py`](scripts/slice_asr_cli.py)
 - Portable-folder packaging flow for Windows distribution
-- Hybrid inference stack: native game.cpp (ggml) for note extraction, ONNX Runtime for ASR, alignment, and RMVPE
+- Hybrid inference stack: native [game.cpp](https://github.com/KakaruHayate/game.cpp) (ggml) for note extraction, ONNX Runtime for ASR, alignment, and RMVPE
 
 ## What Vocal2Midi Does
 
@@ -124,6 +117,9 @@ By default, the GUI expects models in these locations:
 
 You can change these paths in the GUI settings panel.
 
+<details>
+<summary>GAME runtime download and trust notice</summary>
+
 The GAME default path holds the native game.cpp runtime instead of ONNX
 sessions. Download the matching **full-precision (non-Q8)** package for this
 platform into it:
@@ -142,6 +138,8 @@ extracts `game_ggml_cli`, the GGML shared libraries, `game_medium.gguf`,
 > Vocal2Midi launches the `game_ggml_cli` executable found there (the
 > executable can be overridden explicitly with `V2M_GAME_GGML_CLI`). Only use
 > the SHA-256 verified downloader output or a game.cpp package/build you trust.
+
+</details>
 
 ### 3. Launch the GUI
 
@@ -185,30 +183,15 @@ The application-layer job entrypoint is run_auto_lyric_job in [`application/pipe
 - The lyric matcher and G2P path prepare `.lab` content for TiFA or HubertFA alignment.
 - Lyrics can be exported in Hanzi or pinyin-oriented forms depending on mode.
 
-The lightweight Chinese singing ASR integration is based on
-[Xiantaidu/PinyinASR](https://github.com/Xiantaidu/PinyinASR), used for the
-`models/pinyinASR` model path and the `inference/pinyin_asr/` runtime integration.
-
 ### Japanese
 
 In the main hybrid lyric pipeline:
 
 - `romaji` and `kana` lyric modes use the dedicated **mora ASR** path
-- if the output mode is `romaji`, the pipeline uses mora ASR output directly
-- if the output mode is `kana`, the pipeline converts matched mora output to kana for display
+- Lyrics can be exported in romaji or kana forms depending on mode.
 - if reference lyrics are provided, the reference text is processed through `pyopenjtalk` or `kashi-g2p-onnx`, converted to kana mora tokens, then converted again to romaji mora tokens for matching
 
 This keeps Japanese lyric matching consistent with the mora-based ASR path instead of routing through the old phoneme-ASR forced-alignment branch.
-
-The current Japanese mora / romaji ASR integration in this repository is based on
-[Xiantaidu/RomajiASR](https://github.com/Xiantaidu/RomajiASR), the separate
-Japanese singing ASR project used for the `models/romajiASR` model path
-and the `inference/romaji_asr/` runtime integration.
-
-The neural Japanese G2P integration is based on
-[Xiantaidu/kashi-g2p](https://github.com/Xiantaidu/kashi-g2p), used for the
-`models/kashi-g2p-onnx` model path and the `inference/kashi_g2p_ja/` runtime
-integration, providing lattice beam-search candidates for TiFA alignment.
 
 ### English
 
@@ -221,9 +204,6 @@ integration, providing lattice beam-search candidates for TiFA alignment.
   are marked `+`, and melisma notes inside a syllable fall back to `-`.
 - If reference lyrics are provided, they are matched word-by-word against the
   ASR output before alignment.
-- HubertFA aligns through the DiffSinger CMU dict ds_cmudict-07b.txt shipped
-  inside the HubertFA model folder; words missing from the dictionary are warned
-  and skipped.
 
 ### Cantonese
 
@@ -259,77 +239,12 @@ Current defaults:
 - minimum: `5.0` seconds
 - maximum: `10.0` seconds
 
-Validation rules:
+## CLI
 
-- `slice_max_sec` must be greater than `0`
-- `slice_min_sec` must be less than or equal to `slice_max_sec`
+Vocal2Midi includes two headless command-line tools. See their documentation for the full option reference:
 
-## Batch Slice + ASR CLI
-
-For folder-based batch ASR processing:
-
-```bash
-python scripts/slice_asr_cli.py <input_dir> <output_dir> \
-  --asr-model models/Qwen3-ASR-1.7B-dml \
-  --device dml \
-  --language zh
-```
-
-This CLI is focused on:
-
-- scanning input audio files
-- slicing audio or bypassing slicing
-- running local Qwen3-ASR
-- saving chunk audio and `.lab` outputs
-- optionally saving JSON timing / ASR metadata
-
-Supported input extensions currently include:
-
-- `.wav`
-- `.m4a`
-- `.mp3`
-
-Useful options:
-
-```text
---no-slice              bypass slicing and send the whole file to ASR
---asr-batch-size        ASR batch size
---file-batch-size       number of audio files per batch
---rmvpe-model           enable RMVPE-assisted smart slicing
---rmvpe-batch-size      RMVPE batch size
---keep-model            keep the ASR runtime alive across the batch
---keep-rmvpe            keep the RMVPE runtime alive across the batch
---save-json             save slice timing and ASR outputs as JSON
---no-recursive          scan only the top level
---no-skip-existing      force reprocessing of existing outputs
-```
-
-Japanese whole-file example:
-
-```bash
-python scripts/slice_asr_cli.py input output \
-  --asr-model models/Qwen3-ASR-1.7B-dml \
-  --device dml \
-  --language ja \
-  --no-slice
-```
-
-## Auto Lyric CLI
-
-Headless mode: run the full extraction pipeline from audio slicing and ASR to forced alignment and note extraction from the command line, without the GUI. Defaults mirror the GUI settings; any flag overrides them. Full option reference: [scripts/auto_lyric_cli.md](scripts/auto_lyric_cli.md).
-
-```bash
-python scripts/auto_lyric_cli.py <input_files_or_dirs...> -o <output_dir> --language zh --formats mid ustx
-```
-
-- Inputs may be audio files and directories; directory scanning is recursive by default, or flat with `--no-recursive`.
-- `--no-lyrics` extracts pitch only and skips ASR and alignment entirely.
-- `--lyrics` and `--lyrics-file` provide reference lyrics for alignment.
-- `--language zh|ja|en|yue` with `--lyric-format pinyin|hanzi|romaji|kana|word|jyutping`.
-- `--chinese-asr pinyin|qwen`, `--japanese-asr romaji|qwen`, and `--alignment-engine tifa|hfa` select the engines matching the model config page.
-- A batch of files shares one ASR worker process; a failing file is reported and skipped, and the exit code is 1 if any file failed.
-
-
+- [Batch Slice + ASR CLI](docs/batch-slice-asr-cli.md) — slices audio and runs local Qwen3-ASR to produce chunk WAVs, `.lab` transcripts, and optional JSON metadata.
+- [Auto Lyric CLI](docs/auto-lyric-cli.md) — runs the full extraction pipeline, including slicing, ASR, alignment, GAME note extraction, quantization, and export, without the GUI.
 
 ## Windows Setup Scripts
 
@@ -342,18 +257,7 @@ These are useful for a smaller distribution model where the user downloads or in
 
 ## Export Formats
 
-Depending on the selected workflow, Vocal2Midi can export:
-
-- `.mid`
-- `.ustx`
-- `.vsqx`
-- `.svp`
-- `.txt`
-- `.csv`
-- `TextGrid`
-- chunk `.wav` files
-- `.lab`
-- ASR matching logs
+Depending on the selected workflow, Vocal2Midi can export `.mid`, `.ustx`, `.vsqx`, `.svp`, `.txt`, `.csv`, `TextGrid`, chunk `.wav` files, `.lab`, and ASR matching logs.
 
 ## Project Notes
 

@@ -41,6 +41,7 @@ pip-wheel-metadata/
 !/data/.gitkeep
 /models/*
 !/models/.gitkeep
+/docs/private/
 /outputs/
 /tmp_out/
 /.tmp_debug/
