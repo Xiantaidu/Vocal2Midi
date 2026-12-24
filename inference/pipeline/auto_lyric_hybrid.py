@@ -557,6 +557,7 @@ def auto_lyric_hybrid_pipeline(
     chunk_storage_dir=None,
     defer_game: bool = False,
     game_first: bool = False,
+    lrc_context: bool = False,
 ):
     """Run lyric-constrained note extraction or the optional GAME-first flow.
 
@@ -630,9 +631,16 @@ def auto_lyric_hybrid_pipeline(
                 release_game_models()
             except Exception:  # noqa: BLE001 - freeing is an optimisation
                 logger.warning("[Warning] Could not release the GAME sessions; continuing.", exc_info=True)
+        from inference.pipeline.lrc_context import has_lrc_timestamps, strip_lrc_timestamps
+
+        matcher_lyrics = (
+            strip_lrc_timestamps(original_lyrics)
+            if lrc_context and has_lrc_timestamps(original_lyrics)
+            else original_lyrics
+        )
         matcher = create_lyric_matcher(
             ctx.language,
-            original_lyrics,
+            matcher_lyrics,
             engine=japanese_g2p_engine,
             model_dir=kashi_g2p_model_path,
         )
@@ -653,6 +661,7 @@ def auto_lyric_hybrid_pipeline(
             asr_batch_size=asr_batch_size,
             asr_session=asr_session,
             cancel_checker=cancel_checker,
+            lrc_context_text=original_lyrics if lrc_context else None,
         )
         chunk_logs = outcome.chunk_logs
     else:
@@ -758,9 +767,16 @@ def prepare_lyric_matcher(cfg: PipelineConfig, *, cache=None):
     language, use_pinyin_asr = normalize_pipeline_language(cfg.language)
     if language == "zh" and str(cfg.chinese_asr_engine or "").strip().lower() == "pinyin":
         language = PINYIN_ASR_LANGUAGE
+    from inference.pipeline.lrc_context import has_lrc_timestamps, strip_lrc_timestamps
+
+    matcher_lyrics = (
+        strip_lrc_timestamps(cfg.original_lyrics)
+        if cfg.lrc_context and has_lrc_timestamps(cfg.original_lyrics)
+        else cfg.original_lyrics
+    )
     return create_lyric_matcher(
         language,
-        cfg.original_lyrics,
+        matcher_lyrics,
         engine=cfg.japanese_g2p_engine,
         model_dir=cfg.kashi_g2p_model_path,
         g2p_cache=cache,

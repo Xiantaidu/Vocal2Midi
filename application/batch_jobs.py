@@ -78,6 +78,7 @@ def run_asr_for(item, services: BatchJobServices) -> None:
                 asr_session=services.asr_session,
                 japanese_g2p_engine=cfg.japanese_g2p_engine,
                 kashi_g2p_model_path=cfg.kashi_g2p_model_path,
+                lrc_context_text=cfg.original_lyrics if cfg.lrc_context else None,
             )
         if not chars_dict:
             services.log(f"[{item.name}] no usable ASR text; falling back to pitch-only notes.")

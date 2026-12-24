@@ -11,9 +11,16 @@ import tempfile
 from dataclasses import dataclass
 
 from inference.API.asr_api import (
+    DEFAULT_QWEN_ASR_PROMPT,
+    DEFAULT_QWEN_ASR_PROMPT_EN,
     batch_transcribe_asr,
     batch_transcribe_pinyin_asr,
     batch_transcribe_romaji_asr,
+)
+from inference.pipeline.lrc_context import (
+    build_chunk_prompts_for_chunks,
+    has_lrc_timestamps,
+    parse_lrc_lines,
 )
 from inference.API.hfa_api import load_hfa_model, run_hubert_fa, export_hfa_artifacts
 from inference.TiFA.aligner import run_tifa_fa
@@ -63,8 +70,38 @@ def run_qwen_asr_and_fa(
     asr_session=None,
     japanese_g2p_engine="kashi-g2p-onnx",
     kashi_g2p_model_path="",
+    lrc_context_text: str | None = None,
+    lrc_pad_before: float = 1.0,
+    lrc_pad_after: float = 0.0,
+    lrc_min_rms: float = 1e-3,
 ):
-    """Run Qwen text ASR with batching and prepare the .lab files for HubertFA."""
+    """Run Qwen text ASR with batching and prepare the .lab files for HubertFA.
+
+    Time-windowed LRC context injection is **off by default**
+    (``lrc_context_text=None``). When timed LRC text is explicitly provided,
+    each chunk receives only overlapping lines (``pad_after=0.0``) and
+    silent/near-silent chunks below ``lrc_min_rms`` fall back to the default
+    prompt.
+    """
+    asr_prompts = None
+    if lrc_context_text and has_lrc_timestamps(lrc_context_text):
+        lrc_lines = parse_lrc_lines(lrc_context_text)
+        if lrc_lines:
+            base_prompt = (
+                DEFAULT_QWEN_ASR_PROMPT_EN
+                if str(language or "").lower().startswith("en")
+                else DEFAULT_QWEN_ASR_PROMPT
+            )
+            asr_prompts = build_chunk_prompts_for_chunks(
+                chunks,
+                lrc_lines,
+                sr=sr,
+                base_prompt=base_prompt,
+                pad_before=lrc_pad_before,
+                pad_after=lrc_pad_after,
+                min_rms=lrc_min_rms,
+            )
+
     all_results, chunk_indices = batch_transcribe_asr(
         chunks,
         sr,
@@ -77,6 +114,7 @@ def run_qwen_asr_and_fa(
         device=device,
         force_subprocess=True,
         asr_timeout_sec=180,
+        asr_prompts=asr_prompts,
         session=asr_session,
     )
     return process_asr_to_phonemes(
@@ -247,6 +285,7 @@ def _run_lyric_alignment(
     cancel_checker,
     text_dir=None,
     asr_result=None,
+    lrc_context_text: str | None = None,
 ) -> _AlignmentOutcome:
     """Stages 1+2: phoneme/text ASR followed by forced alignment (HFA or TiFA).
 
@@ -334,6 +373,7 @@ def _run_lyric_alignment(
                     asr_session=asr_session,
                     japanese_g2p_engine=japanese_g2p_engine,
                     kashi_g2p_model_path=kashi_g2p_model_path,
+                    lrc_context_text=lrc_context_text,
                 )
         _check_cancel()
 

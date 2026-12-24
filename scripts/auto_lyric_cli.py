@@ -184,6 +184,12 @@ def build_argparser(defaults: dict) -> argparse.ArgumentParser:
         default=False,
         help="Transcribe notes independently with GAME, then map aligned lyrics onto them",
     )
+    parser.add_argument(
+        "--lrc-context",
+        action="store_true",
+        default=False,
+        help="Opt-in: inject time-windowed LRC lines into Qwen3-ASR context (off by default)",
+    )
     parser.add_argument("--slicing", choices=("smart", "heuristic", "default", "grid"), default="smart",
                         help="Audio slicing method (default: smart)")
     parser.add_argument("--min-seconds", type=float, default=defaults["slice_min_sec"], help="Slice min duration (s)")
@@ -332,6 +338,7 @@ def build_config(args, audio_path: Path, ts_list: list, asr_session=None):
         output_formats=list(args.formats),
         output_lyrics=output_lyrics,
         game_first=args.game_first,
+        lrc_context=args.lrc_context,
         output_pitch_curve=args.pitch_curve,
         slicing_method=args.slicing,
         slice_min_sec=args.min_seconds,

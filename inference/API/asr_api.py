@@ -538,17 +538,39 @@ class AsrSubprocessSession:
         asr_lang,
         asr_prompt,
         asr_batch_size,
+        asr_prompts=None,
         cancel_checker=None,
     ):
-        """Transcribe the given wav paths in batches; one result entry per path."""
+        """Transcribe the given wav paths in batches; one result entry per path.
+
+        When ``asr_prompts`` is provided (one prompt per path), paths sharing
+        the same prompt are kept together and differing prompts are sent as
+        separate worker requests without changing the worker wire protocol.
+        """
         if not audio_paths:
             return []
-        batches = [audio_paths[i:i + asr_batch_size] for i in range(0, len(audio_paths), asr_batch_size)]
-        total_batches = len(batches)
+        if asr_prompts is not None:
+            if len(asr_prompts) != len(audio_paths):
+                raise ValueError(
+                    f"asr_prompts length ({len(asr_prompts)}) must match audio_paths ({len(audio_paths)})"
+                )
+            grouped: list[tuple[list[str], str]] = []
+            for path, prompt in zip(audio_paths, asr_prompts):
+                p_str = str(prompt or asr_prompt)
+                if grouped and grouped[-1][1] == p_str and len(grouped[-1][0]) < asr_batch_size:
+                    grouped[-1][0].append(path)
+                else:
+                    grouped.append(([path], p_str))
+        else:
+            grouped = [
+                (audio_paths[i:i + asr_batch_size], asr_prompt)
+                for i in range(0, len(audio_paths), asr_batch_size)
+            ]
+        total_batches = len(grouped)
         all_results = []
         self._ensure_worker(model_path, device, cancel_checker)
         logger.info(f"ASR subprocess worker ready for {total_batches} batch(es).")
-        for i, batch in enumerate(batches):
+        for i, (batch, batch_prompt) in enumerate(grouped):
             batch_no = i + 1
             self._task_queue.put(
                 {
@@ -556,7 +578,7 @@ class AsrSubprocessSession:
                     "task_id": i,
                     "paths": batch,
                     "asr_lang": asr_lang,
-                    "asr_prompt": asr_prompt,
+                    "asr_prompt": batch_prompt,
                 }
             )
             logger.info(f"  Waiting for ASR batch {batch_no}/{total_batches}...")
@@ -626,12 +648,14 @@ def batch_transcribe_asr(
     force_subprocess=False,
     asr_timeout_sec=180,
     asr_prompt: str | None = None,
+    asr_prompts=None,
     session: "AsrSubprocessSession | None" = None,
 ):
     """Saves chunks to temp_dir and runs batched ASR transcription.
 
     With force_subprocess=True and a shared `session` the spawned worker is
     reused across calls; without a session it is one-shot.
+    When ``asr_prompts`` is given, it supplies one prompt per chunk.
     """
     asr_batch_size = max(1, int(asr_batch_size))
     asr_lang = QWEN_ASR_LANGUAGE_NAMES.get(
@@ -642,6 +666,10 @@ def batch_transcribe_asr(
             DEFAULT_QWEN_ASR_PROMPT_EN
             if asr_lang == "English"
             else DEFAULT_QWEN_ASR_PROMPT
+        )
+    if asr_prompts is not None and len(asr_prompts) != len(chunks):
+        raise ValueError(
+            f"asr_prompts length ({len(asr_prompts)}) must match chunks ({len(chunks)})"
         )
     logger.info(f"[ASR API] Running ASR with Qwen runtime (Batch Size: {asr_batch_size}, Language: {asr_lang})...")
 
@@ -657,8 +685,6 @@ def batch_transcribe_asr(
     if not audio_paths:
         return [], []
 
-    batches = [audio_paths[i:i + asr_batch_size] for i in range(0, len(audio_paths), asr_batch_size)]
-    total_batches = len(batches)
     all_results = []
 
     if force_subprocess:
@@ -678,6 +704,7 @@ def batch_transcribe_asr(
                 asr_lang=asr_lang,
                 asr_prompt=asr_prompt,
                 asr_batch_size=asr_batch_size,
+                asr_prompts=asr_prompts,
                 cancel_checker=cancel_checker,
             )
         finally:
@@ -688,7 +715,22 @@ def batch_transcribe_asr(
         if asr_model is None:
             raise ValueError("asr_model is required when force_subprocess=False")
 
-        for i, batch in enumerate(batches):
+        if asr_prompts is not None:
+            grouped = []
+            for path, prompt in zip(audio_paths, asr_prompts):
+                p_str = str(prompt or asr_prompt)
+                if grouped and grouped[-1][1] == p_str and len(grouped[-1][0]) < asr_batch_size:
+                    grouped[-1][0].append(path)
+                else:
+                    grouped.append(([path], p_str))
+        else:
+            grouped = [
+                (audio_paths[i:i + asr_batch_size], asr_prompt)
+                for i in range(0, len(audio_paths), asr_batch_size)
+            ]
+        total_batches = len(grouped)
+
+        for i, (batch, batch_prompt) in enumerate(grouped):
             if cancel_checker and cancel_checker():
                 raise InterruptedError("ASR task cancelled")
 
@@ -696,7 +738,7 @@ def batch_transcribe_asr(
             logger.info(f"  Processing ASR batch {batch_no}/{total_batches} (size={len(batch)})...")
             try:
                 batch_start = time.perf_counter()
-                results = _transcribe_task(batch, asr_lang, asr_prompt, model=asr_model)
+                results = _transcribe_task(batch, asr_lang, batch_prompt, model=asr_model)
                 cost = time.perf_counter() - batch_start
                 logger.info(f"  ASR batch {batch_no}/{total_batches} done in {cost:.2f}s")
                 all_results.extend(results)
