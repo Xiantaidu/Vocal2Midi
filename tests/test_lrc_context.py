@@ -61,6 +61,10 @@ def test_build_chunk_context_respects_max_chars():
     lines = [(1.0, "abcdef"), (2.0, "ghijkl"), (3.0, "mnopqr")]
     assert build_chunk_context(lines, 0.0, 5.0, max_chars=10) == "abcdef"
 
+    # Oversized first line is truncated instead of bypassing max_chars.
+    long_line = [(1.0, "x" * 250), (2.0, "next")]
+    assert build_chunk_context(long_line, 0.0, 5.0, max_chars=200) == "x" * 200
+
 
 def test_build_chunk_prompts_skips_silent_and_near_silent_chunks():
     lines = parse_lrc_lines(SAMPLE_LRC)
@@ -121,6 +125,67 @@ def test_batch_transcribe_asr_groups_per_chunk_prompts(tmp_path, monkeypatch):
             language="zh",
             asr_prompts=["only-one"],
         )
+
+
+def test_non_contiguous_prompts_preserve_chunk_order(tmp_path, monkeypatch):
+    # In-process path: ["P1", "P2", "P1"] must stay split into 3 ordered batches.
+    captured_inproc = []
+
+    class _FakeModel:
+        def transcribe(self, audio, language, context):
+            captured_inproc.append((list(audio), context))
+            return [f"{context}:{p.split('chunk_')[-1]}" for p in audio]
+
+    chunks = [
+        {"waveform": np.full(1600, 0.05, dtype=np.float32)} for _ in range(3)
+    ]
+    res, idxs = asr_api.batch_transcribe_asr(
+        chunks,
+        sr=16000,
+        asr_model=_FakeModel(),
+        temp_dir_path=tmp_path,
+        asr_batch_size=4,
+        language="zh",
+        asr_prompts=["P1", "P2", "P1"],
+    )
+    assert idxs == [0, 1, 2]
+    assert [c[1] for c in captured_inproc] == ["P1", "P2", "P1"]
+    # zh sanitizer strips ASCII letters/punctuation, keeping digits in order.
+    assert res == ["1 0", "2 1", "1 2"]
+
+    # Subprocess session path: same ordering guarantee across worker requests.
+    session = asr_api.AsrSubprocessSession(startup_timeout_sec=5, batch_timeout_sec=5)
+    sent = []
+
+    class _FakeQueue:
+        def put(self, msg):
+            sent.append(msg)
+
+    def _fake_wait(*args, **kwargs):
+        msg = sent[-1]
+        return {
+            "type": "result",
+            "task_id": msg["task_id"],
+            "result": [f"{msg['asr_prompt']}:{p}" for p in msg["paths"]],
+        }
+
+    session._task_queue = _FakeQueue()
+    session._result_queue = object()
+    session._worker = object()
+    monkeypatch.setattr(session, "_ensure_worker", lambda *a, **k: None)
+    monkeypatch.setattr(asr_api, "_wait_for_worker_message", _fake_wait)
+
+    out = session.transcribe(
+        ["c0.wav", "c1.wav", "c2.wav"],
+        model_path="m",
+        device="cpu",
+        asr_lang="Chinese",
+        asr_prompt="BASE",
+        asr_batch_size=4,
+        asr_prompts=["P1", "P2", "P1"],
+    )
+    assert [m["asr_prompt"] for m in sent] == ["P1", "P2", "P1"]
+    assert out == ["P1:c0.wav", "P2:c1.wav", "P1:c2.wav"]
 
 
 def test_run_qwen_asr_and_fa_defaults_off_and_opts_in(tmp_path, monkeypatch):

@@ -92,8 +92,12 @@ def build_chunk_context(
     total_chars = 0
     for ts, lyric in lrc_lines:
         if lo <= float(ts) <= hi:
-            if max_chars > 0 and total_chars > 0 and total_chars + len(lyric) > max_chars:
-                break
+            if max_chars > 0:
+                if total_chars > 0 and total_chars + len(lyric) > max_chars:
+                    break
+                if total_chars == 0 and len(lyric) > max_chars:
+                    selected.append(lyric[:max_chars])
+                    break
             selected.append(lyric)
             total_chars += len(lyric) + 1
     return "\n".join(selected)
