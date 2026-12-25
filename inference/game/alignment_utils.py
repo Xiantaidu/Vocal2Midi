@@ -150,7 +150,8 @@ def align_notes_to_words(
 
             if has_onset_inside:
                 first_in_word = True
-                cursor = start
+                # an earlier note may run past the word start; that time is taken
+                cursor = max(start, float(note_end[scan_idx - 1])) if scan_idx > 0 else start
                 idx = scan_idx
                 while idx < len(note_seq) and note_start[idx] < end - _ALIGN_MIN_GAP:
                     gap = note_start[idx] - cursor
