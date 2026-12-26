@@ -137,6 +137,39 @@ class SequenceAligner:
 
         return prev[n]
 
+    def _start_prior_cost(
+            self,
+            start: int,
+            hint_start: Optional[int],
+            input_len: int,
+    ) -> float:
+        """Bidirectional monotonic start-position prior around ``hint_start``.
+
+        Placed directly into ``dp[0][j]`` of the semi-global DP so that the
+        optimal path minimizes ``edit_cost + start_prior_cost(start)`` globally:
+        - Slightly rewards continuing right after the previous chunk cursor.
+        - Penalizes backward re-eating (overlapping the previous chunk).
+        - Applies a bounded graduated penalty to far forward/backward jumps so
+          1-2 ASR errors in an early chorus do not jump +100 tokens to a later
+          identical chorus, while genuine large skips remain possible.
+        """
+        if hint_start is None:
+            return 0.0
+        delta = start - hint_start
+        if 0 <= delta <= 12:
+            return -0.20
+        near_forward = max(input_len, 24)
+        if 12 < delta <= near_forward:
+            return 0.015 * (delta - 12)
+        if delta > near_forward:
+            return min(4.0, 0.8 + (delta - near_forward) * 0.02)
+        back = -delta
+        if back <= 2:
+            return 0.15 * back
+        if back <= 15:
+            return 0.6 + 0.12 * back
+        return min(5.0, 2.4 + 0.025 * (back - 15))
+
     def find_best_match(
             self,
             input_seq: List[str],
@@ -156,35 +189,121 @@ class SequenceAligner:
         long_input_note = ""
         if input_len > ref_len:
             # Allow input longer than the reference: ASR often inserts or hallucinates
-            # extra words, so keep the windowed edit-distance path as a best-effort recovery.
+            # extra words, so keep the semi-global path as a best-effort recovery.
             long_input_note = "Input longer than reference; attempted approximate alignment"
 
-        direct_start = self._find_exact_match(input_seq, reference_seq, hint_start=hint_start)
-        if direct_start != -1:
-            return self._build_exact_match_result(
-                direct_start, input_len, reference_seq, reference_text
-            )
+        # Short-circuit exact match when there is no cursor hint, or when an
+        # exact match appears near the cursor. Far-away exact matches (e.g. a
+        # later repeated chorus) must compete with near-cursor approximate
+        # matches under the bidirectional prior instead of short-circuiting.
+        if hint_start is None:
+            direct_start = self._find_exact_match(input_seq, reference_seq, hint_start=None)
+            if direct_start != -1:
+                return self._build_exact_match_result(
+                    direct_start, input_len, reference_seq, reference_text
+                )
+        elif input_len <= ref_len:
+            lo = max(0, hint_start - 2)
+            hi = min(ref_len - input_len, hint_start + 30)
+            for start in range(lo, hi + 1):
+                if reference_seq[start:start + input_len] == input_seq:
+                    return self._build_exact_match_result(
+                        start, input_len, reference_seq, reference_text
+                    )
 
-        window_size = self._determine_window_size(
-            input_len, ref_len, max_window_scale, extra_window
-        )
+        # Semi-global alignment with dp[0][j] = start_prior(j, hint_start).
+        # Asymmetric costs (del > sub > ins) prevent the DP from silently
+        # dropping noisy tail ASR syllables instead of aligning them to the
+        # reference, while allowing moderate reference omissions.
+        del_c = float(self.deletion_cost) * 1.3
+        ins_c = float(self.insertion_cost) * 0.85
+        sub_base = float(self.substitution_cost)
 
-        best_start, _ = self._scan_windows(
-            input_seq, reference_seq, window_size, input_len, hint_start=hint_start
-        )
-        if best_start == -1:
+        sub_cache: dict[tuple[str, str], float] = {}
+        sub_fn = self._substitution_cost_between
+
+        dp = [[0.0] * (ref_len + 1) for _ in range(input_len + 1)]
+        bt = [[EditOperation.MATCH] * (ref_len + 1) for _ in range(input_len + 1)]
+
+        for j in range(ref_len + 1):
+            dp[0][j] = self._start_prior_cost(j, hint_start, input_len)
+        for i in range(1, input_len + 1):
+            dp[i][0] = dp[i - 1][0] + del_c
+            bt[i][0] = EditOperation.DELETE
+
+        for i in range(1, input_len + 1):
+            s1 = input_seq[i - 1]
+            dp_i = dp[i]
+            dp_im1 = dp[i - 1]
+            bt_i = bt[i]
+            for j in range(1, ref_len + 1):
+                s2 = reference_seq[j - 1]
+                if s1 == s2:
+                    sub_v = dp_im1[j - 1]
+                    op = EditOperation.MATCH
+                else:
+                    pair = (s1, s2)
+                    c = sub_cache.get(pair)
+                    if c is None:
+                        c = sub_fn(s1, s2)
+                        sub_cache[pair] = c
+                    sub_v = dp_im1[j - 1] + c
+                    op = EditOperation.SUBSTITUTE
+
+                del_v = dp_im1[j] + del_c
+                ins_v = dp_i[j - 1] + ins_c
+
+                best = sub_v
+                if del_v < best:
+                    best = del_v
+                    op = EditOperation.DELETE
+                if ins_v < best:
+                    best = ins_v
+                    op = EditOperation.INSERT
+                dp_i[j] = best
+                bt_i[j] = op
+
+        last_row = dp[input_len]
+        best_j = 1
+        best_total = last_row[1]
+        for j in range(2, ref_len + 1):
+            v = last_row[j]
+            if v < best_total:
+                best_total = v
+                best_j = j
+
+        # Backtrack to row 0 to recover exact [actual_start, actual_end) and
+        # count how many input syllables matched (exact or phonetically close).
+        i, j = input_len, best_j
+        hit_count = 0
+        while i > 0:
+            op = bt[i][j]
+            if op == EditOperation.MATCH:
+                hit_count += 1
+                i -= 1
+                j -= 1
+            elif op == EditOperation.SUBSTITUTE:
+                if sub_cache.get((input_seq[i - 1], reference_seq[j - 1]), sub_base) <= 0.4 * sub_base:
+                    hit_count += 1
+                i -= 1
+                j -= 1
+            elif op == EditOperation.DELETE:
+                i -= 1
+            else:  # INSERT
+                j -= 1
+        actual_start = j
+        actual_end = best_j
+
+        if actual_end <= actual_start or (hit_count / float(input_len)) < 0.25:
+            reason = "No matching window found"
             if long_input_note:
-                return "", -1, -1, None, None, f"{long_input_note}; no matching window found"
-            return "", -1, -1, None, None, "No matching window found"
+                reason = f"{long_input_note}; {reason}"
+            return "", -1, -1, None, None, reason
 
-        matched_text, start, end, matched_phonetic_list, matched_text_list, reason = self._build_match_from_alignment(
-            input_seq, reference_seq, reference_text, best_start, window_size
-        )
-
-        if long_input_note:
-            reason = f"{long_input_note}; {reason}" if reason else long_input_note
-
-        return matched_text, start, end, matched_phonetic_list, matched_text_list, reason
+        matched_phonetic_list = reference_seq[actual_start:actual_end]
+        matched_text_list = reference_text[actual_start:actual_end] if reference_text else []
+        matched_text = " ".join(matched_text_list) if matched_text_list else ""
+        return matched_text, actual_start, actual_end, matched_phonetic_list, matched_text_list, long_input_note
 
     @staticmethod
     def _find_exact_match(

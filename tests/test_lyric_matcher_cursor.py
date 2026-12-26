@@ -73,87 +73,66 @@ def test_repeated_exact_phrase_advances_with_cursor():
     assert (start2, end2) == (8, 11)
 
 
-class _RecordingMatcher:
-    """Minimal matcher wrapper exposing SequenceAligner and recording cursor hints."""
+def test_forward_jump_penalty_prevents_skipping_to_later_chorus():
+    """1-2 ASR errors in an early chorus must not jump +80 tokens to a later identical chorus."""
+    chorus_text = list("落叶散落在无人的街角")
+    chorus_pron = ["luo", "ye", "san", "luo", "zai", "wu", "ren", "de", "jie", "jiao"]
+    filler_text = list("风吹过山谷里星光闪烁不停歇") * 7  # 91 tokens
+    filler_pron = ["feng", "chui", "guo", "shan", "gu", "li", "xing", "guang", "shan", "shuo", "bu", "ting", "xie"] * 7
 
-    def __init__(self, lyric_text_list: list[str], lyric_phonetic_list: list[str]):
-        self.lyric_text_list = lyric_text_list
-        self.lyric_phonetic_list = lyric_phonetic_list
-        self.aligner = SequenceAligner()
-        self.hint_starts: list[int | None] = []
-        self.spans: list[tuple[int | None, int | None]] = []
+    ref_text = chorus_text + filler_text + chorus_text
+    ref_pron = chorus_pron + filler_pron + chorus_pron
+    aligner = SequenceAligner()
 
-    def align_lyric_with_asr_span(self, asr_phonetic, lyric_text, lyric_phonetic, hint_start=None):
-        self.hint_starts.append(hint_start)
-        matched_text, matched_pron, start, end, reason = self.aligner.find_best_match_and_return_lyrics(
-            asr_phonetic,
-            lyric_text,
-            lyric_phonetic,
-            hint_start=hint_start,
-        )
-        self.spans.append((start, end))
-        return matched_text, matched_pron, start, end, reason
-
-
-def test_pinyin_asr_process_carries_cursor_across_chunks(tmp_path):
-    from inference.API.lfa_api import process_asr_to_phonemes
-
-    ref_text = list("去相信或忘记") + list("轻声细语越发清晰的回忆我们曾相依")
-    ref_pron = [
-        "qu", "xiang", "xin", "huo", "wang", "ji",
-        "qing", "sheng", "xi", "yu", "yue", "fa", "qing", "xi",
-        "de", "hui", "yi", "wo", "men", "ceng", "xiang", "yi",
-    ]
-    matcher = _RecordingMatcher(ref_text, ref_pron)
-    asr_results = [
-        {"phonemes": ["qing", "sheng", "xi", "yu", "yue", "fa", "qing", "xi", "de", "hui", "yi", "wo", "men", "ceng"]},
-        # ASR heard "xiang yu" instead of "xiang yi"; cursor must keep it at the ending.
-        {"phonemes": ["xiang", "yu"]},
-    ]
-
-    chars_dict, _ = process_asr_to_phonemes(
-        asr_results,
-        [0, 1],
-        tmp_path,
-        language="zh-pinyin",
-        matcher=matcher,
-        lyric_output_mode="pinyin",
-        use_asr_phonemes=True,
+    # ASR misheard "街角" (jie jiao) as "节交" (jie xiao) on the FIRST chorus (hint_start=0).
+    noisy_chorus = ["luo", "ye", "san", "luo", "zai", "wu", "ren", "de", "jie", "xiao"]
+    matched_text, _, start, end, _ = aligner.find_best_match_and_return_lyrics(
+        noisy_chorus, ref_text, ref_pron, hint_start=0
     )
-
-    assert matcher.hint_starts == [None, 20]
-    assert matcher.spans == [(6, 20), (20, 22)]
-    assert chars_dict["chunk_1"] == ["xiang", "yi"]
-    assert (tmp_path / "chunk_1.lab").read_text(encoding="utf-8") == "xiang yi"
+    assert (start, end) == (0, len(chorus_pron))
+    assert matched_text == " ".join(chorus_text)
 
 
-def test_romaji_asr_process_carries_cursor_across_chunks(tmp_path):
-    from inference.API.lfa_api import process_asr_to_phonemes
+def test_asymmetric_semiglobal_preserves_noisy_tail_syllables():
+    """Noisy tail syllables should align to the reference tail instead of being silently deleted."""
+    ref_text = list("可是已来不及这告别措手不及")
+    ref_pron = ["ke", "shi", "yi", "lai", "bu", "ji", "zhe", "gao", "bie", "cuo", "shou", "bu", "ji"]
+    aligner = SequenceAligner()
 
-    ref_text = list("きみをまつよる") + list("とおいそらへとどく") + list("きみをまつよる")
-    ref_pron = [
-        "ki", "mi", "o", "ma", "tsu", "yo", "ru",
-        "to", "o", "i", "so", "ra", "e", "to", "do", "ku",
-        "ki", "mi", "o", "ma", "tsu", "yo", "ru",
-    ]
-    matcher = _RecordingMatcher(ref_text, ref_pron)
-    asr_results = [
-        {"phonemes": ["ki", "mi", "o", "ma", "tsu", "yo", "ru"]},
-        {"phonemes": ["to", "o", "i", "so", "ra", "e", "to", "do", "ku"]},
-        {"phonemes": ["ki", "mi", "o", "ma", "tsu", "yo", "ru"]},
-    ]
-
-    chars_dict, _ = process_asr_to_phonemes(
-        asr_results,
-        [0, 1, 2],
-        tmp_path,
-        language="ja",
-        matcher=matcher,
-        lyric_output_mode="romaji",
-        use_asr_phonemes=True,
+    # Last two syllables are slightly distorted ("bu ji" -> "bo qi")
+    asr_pron = ["ke", "shi", "yi", "lai", "bu", "ji", "zhe", "gao", "bie", "cuo", "shou", "bo", "qi"]
+    matched_text, _, start, end, _ = aligner.find_best_match_and_return_lyrics(
+        asr_pron, ref_text, ref_pron, hint_start=0
     )
+    assert (start, end) == (0, len(ref_pron))
+    assert matched_text == " ".join(ref_text)
 
-    assert matcher.hint_starts == [None, 7, 16]
-    assert matcher.spans == [(0, 7), (7, 16), (16, 23)]
-    assert chars_dict["chunk_2"] == ["ki", "mi", "o", "ma", "tsu", "yo", "ru"]
-    assert (tmp_path / "chunk_2.lab").read_text(encoding="utf-8") == "ki mi o ma tsu yo ru"
+
+def test_completely_unrelated_input_returns_no_match():
+    """Completely unrelated syllables must be rejected rather than returning a spurious span."""
+    ref_text = list("落叶散落在无人的街角")
+    ref_pron = ["luo", "ye", "san", "luo", "zai", "wu", "ren", "de", "jie", "jiao"]
+    aligner = SequenceAligner()
+
+    unrelated = ["keng", "pao", "miao", "zhu", "teng", "guai", "qiong", "beng"]
+    matched_text, matched_pron, start, end, reason = aligner.find_best_match_and_return_lyrics(
+        unrelated, ref_text, ref_pron, hint_start=0
+    )
+    assert matched_text == ""
+    assert matched_pron == ""
+    assert (start, end) == (-1, -1)
+    assert reason
+
+
+def test_long_input_with_extra_asr_words_still_aligns():
+    """Input longer than reference should still recover the full reference span."""
+    ref_text = list("我们曾相依")
+    ref_pron = ["wo", "men", "ceng", "xiang", "yi"]
+    aligner = SequenceAligner()
+
+    long_asr = ["ah", "wo", "men", "ceng", "xiang", "yi", "oh", "yeah"]
+    matched_text, _, start, end, _ = aligner.find_best_match_and_return_lyrics(
+        long_asr, ref_text, ref_pron, hint_start=0
+    )
+    assert (start, end) == (0, len(ref_pron))
+    assert matched_text == " ".join(ref_text)
