@@ -136,3 +136,155 @@ def test_long_input_with_extra_asr_words_still_aligns():
     )
     assert (start, end) == (0, len(ref_pron))
     assert matched_text == " ".join(ref_text)
+
+
+def test_short_unrelated_input_requires_exact_syllable_match():
+    """Short inputs (<= 4 syllables) without any exact syllable match must be rejected."""
+    ref_text = list("你问我爱你有多深我爱你有几分月亮代表我的心")
+    ref_pron = [
+        "ni", "wen", "wo", "ai", "ni", "you", "duo", "shen",
+        "wo", "ai", "ni", "you", "ji", "fen",
+        "yue", "liang", "dai", "biao", "wo", "de", "xin",
+    ]
+    aligner = SequenceAligner()
+
+    # "谢谢大家" has a close syllable ("da" ~ "dai") but zero exact matches.
+    unrelated_short = ["xie", "xie", "da", "jia"]
+    for hint in (None, 0, 10, 14):
+        matched_text, matched_pron, start, end, reason = aligner.find_best_match_and_return_lyrics(
+            unrelated_short, ref_text, ref_pron, hint_start=hint
+        )
+        assert matched_text == ""
+        assert matched_pron == ""
+        assert (start, end) == (-1, -1)
+        assert reason
+
+    # Even if a 4-syllable unrelated phrase collides on 1 exact homophone ("xie" in "那些"),
+    # hit rate 1/4 < 0.40 still rejects the spurious replacement.
+    homophone_ref_text = list("记得起那些不经意的夜深人静")
+    homophone_ref_pron = ["ji", "de", "qi", "na", "xie", "bu", "jing", "yi", "de", "ye", "shen", "ren", "jing"]
+    matched_text, matched_pron, start, end, reason = aligner.find_best_match_and_return_lyrics(
+        unrelated_short, homophone_ref_text, homophone_ref_pron, hint_start=0
+    )
+    assert matched_text == ""
+    assert matched_pron == ""
+    assert (start, end) == (-1, -1)
+    assert reason
+
+
+class _RecordingMatcher:
+    """Minimal matcher wrapper exposing SequenceAligner and recording cursor hints."""
+
+    def __init__(self, lyric_text_list: list[str], lyric_phonetic_list: list[str]):
+        self.lyric_text_list = lyric_text_list
+        self.lyric_phonetic_list = lyric_phonetic_list
+        self.aligner = SequenceAligner()
+        self.hint_starts: list[int | None] = []
+        self.spans: list[tuple[int | None, int | None]] = []
+
+    def align_lyric_with_asr_span(self, asr_phonetic, lyric_text, lyric_phonetic, hint_start=None):
+        self.hint_starts.append(hint_start)
+        matched_text, matched_pron, start, end, reason = self.aligner.find_best_match_and_return_lyrics(
+            asr_phonetic,
+            lyric_text,
+            lyric_phonetic,
+            hint_start=hint_start,
+        )
+        self.spans.append((start, end))
+        return matched_text, matched_pron, start, end, reason
+
+
+def test_pinyin_asr_process_carries_cursor_across_chunks(tmp_path):
+    from inference.API.lfa_api import process_asr_to_phonemes
+
+    ref_text = list("去相信或忘记") + list("轻声细语越发清晰的回忆我们曾相依")
+    ref_pron = [
+        "qu", "xiang", "xin", "huo", "wang", "ji",
+        "qing", "sheng", "xi", "yu", "yue", "fa", "qing", "xi",
+        "de", "hui", "yi", "wo", "men", "ceng", "xiang", "yi",
+    ]
+    matcher = _RecordingMatcher(ref_text, ref_pron)
+    asr_results = [
+        {"phonemes": ["qing", "sheng", "xi", "yu", "yue", "fa", "qing", "xi", "de", "hui", "yi", "wo", "men", "ceng"]},
+        # ASR heard "xiang yu" instead of "xiang yi"; cursor must keep it at the ending.
+        {"phonemes": ["xiang", "yu"]},
+    ]
+
+    chars_dict, _ = process_asr_to_phonemes(
+        asr_results,
+        [0, 1],
+        tmp_path,
+        language="zh-pinyin",
+        matcher=matcher,
+        lyric_output_mode="pinyin",
+        use_asr_phonemes=True,
+    )
+
+    assert matcher.hint_starts == [None, 20]
+    assert matcher.spans == [(6, 20), (20, 22)]
+    assert chars_dict["chunk_1"] == ["xiang", "yi"]
+    assert (tmp_path / "chunk_1.lab").read_text(encoding="utf-8") == "xiang yi"
+
+
+def test_romaji_asr_process_carries_cursor_across_chunks(tmp_path):
+    from inference.API.lfa_api import process_asr_to_phonemes
+
+    ref_text = list("きみをまつよる") + list("とおいそらへとどく") + list("きみをまつよる")
+    ref_pron = [
+        "ki", "mi", "o", "ma", "tsu", "yo", "ru",
+        "to", "o", "i", "so", "ra", "e", "to", "do", "ku",
+        "ki", "mi", "o", "ma", "tsu", "yo", "ru",
+    ]
+    matcher = _RecordingMatcher(ref_text, ref_pron)
+    asr_results = [
+        {"phonemes": ["ki", "mi", "o", "ma", "tsu", "yo", "ru"]},
+        {"phonemes": ["to", "o", "i", "so", "ra", "e", "to", "do", "ku"]},
+        {"phonemes": ["ki", "mi", "o", "ma", "tsu", "yo", "ru"]},
+    ]
+
+    chars_dict, _ = process_asr_to_phonemes(
+        asr_results,
+        [0, 1, 2],
+        tmp_path,
+        language="ja",
+        matcher=matcher,
+        lyric_output_mode="romaji",
+        use_asr_phonemes=True,
+    )
+
+    assert matcher.hint_starts == [None, 7, 16]
+    assert matcher.spans == [(0, 7), (7, 16), (16, 23)]
+    assert chars_dict["chunk_2"] == ["ki", "mi", "o", "ma", "tsu", "yo", "ru"]
+    assert (tmp_path / "chunk_2.lab").read_text(encoding="utf-8") == "ki mi o ma tsu yo ru"
+
+
+def test_short_unrelated_chunk_preserves_asr_and_cursor_across_chunks(tmp_path):
+    from inference.API.lfa_api import process_asr_to_phonemes
+
+    ref_text = list("你问我爱你有多深") + list("月亮代表我的心")
+    ref_pron = [
+        "ni", "wen", "wo", "ai", "ni", "you", "duo", "shen",
+        "yue", "liang", "dai", "biao", "wo", "de", "xin",
+    ]
+    matcher = _RecordingMatcher(ref_text, ref_pron)
+    asr_results = [
+        {"phonemes": ["ni", "wen", "wo", "ai", "ni", "you", "duo", "shen"]},
+        # Unrelated short spoken interjection ("谢谢大家") must stay raw ASR and NOT move cursor.
+        {"phonemes": ["xie", "xie", "da", "jia"]},
+        {"phonemes": ["yue", "liang", "dai", "biao", "wo", "de", "xin"]},
+    ]
+
+    chars_dict, _ = process_asr_to_phonemes(
+        asr_results,
+        [0, 1, 2],
+        tmp_path,
+        language="zh-pinyin",
+        matcher=matcher,
+        lyric_output_mode="pinyin",
+        use_asr_phonemes=True,
+    )
+
+    assert matcher.hint_starts == [None, 8, 8]
+    assert matcher.spans == [(0, 8), (-1, -1), (8, 15)]
+    assert chars_dict["chunk_1"] == ["xie", "xie", "da", "jia"]
+    assert chars_dict["chunk_2"] == ["yue", "liang", "dai", "biao", "wo", "de", "xin"]

@@ -273,12 +273,14 @@ class SequenceAligner:
                 best_j = j
 
         # Backtrack to row 0 to recover exact [actual_start, actual_end) and
-        # count how many input syllables matched (exact or phonetically close).
+        # count exact vs. phonetically close syllable matches.
         i, j = input_len, best_j
+        exact_hit_count = 0
         hit_count = 0
         while i > 0:
             op = bt[i][j]
             if op == EditOperation.MATCH:
+                exact_hit_count += 1
                 hit_count += 1
                 i -= 1
                 j -= 1
@@ -294,7 +296,11 @@ class SequenceAligner:
         actual_start = j
         actual_end = best_j
 
-        if actual_end <= actual_start or (hit_count / float(input_len)) < 0.25:
+        if (
+            actual_end <= actual_start
+            or (hit_count / float(input_len)) < 0.25
+            or (input_len <= 4 and (exact_hit_count < 1 or (hit_count / float(input_len)) < 0.40))
+        ):
             reason = "No matching window found"
             if long_input_note:
                 reason = f"{long_input_note}; {reason}"
