@@ -1,20 +1,16 @@
-"""ja_g2p_onnx integration: shared loader, TiFA converter, HFA JaG2p backend.
-Real-model tests skip when the onnx bundle is absent; the model is the primary
-Japanese G2P for both engines (kanji -> kana -> romaji -> phonemes).
-"""
+"""Kashi integration for the shared ONNX runtime, TiFA and LyricFA."""
 from pathlib import Path
 
 import pytest
+from inference.ja_onnx_g2p import has_local_unidic, resolve_ja_model_dir
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-MODEL_DIR = PROJECT_ROOT / "models" / "kashi-g2p-onnx"
-if not (MODEL_DIR / "model.onnx").is_file():
-    MODEL_DIR = PROJECT_ROOT / "models" / "ja_g2p_onnx"
+MODEL_DIR = resolve_ja_model_dir()
 TIFA_MODEL_DIR = PROJECT_ROOT / "models" / "tifa-1.0-onnx"
 
 pytestmark = pytest.mark.skipif(
-    not (MODEL_DIR / "model.onnx").is_file(),
-    reason="kashi-g2p-onnx model bundle not present",
+    not (MODEL_DIR / "model.onnx").is_file() or not has_local_unidic(),
+    reason="Kashi model or local UniDic bundle not present",
 )
 requires_tifa = pytest.mark.skipif(
     not (TIFA_MODEL_DIR / "vocabulary.json").is_file(),
@@ -40,19 +36,40 @@ def test_runtime_reads_digit_strings(runtime):
     assert runtime.predict("12年")["reading"].startswith("じゅうに")
 
 
-def test_particle_edge_reading_is_normalized():
-    from inference.ja_onnx_g2p import normalize_edge_reading
+def test_runtime_scores_within_fixed_words_across_model_windows(runtime, monkeypatch):
+    from inference.kashi_g2p_ja.g2p_onnx_runtime import SEQ_LEN
 
-    # particle edges after a word boundary read as pronunciation
-    assert normalize_edge_reading("は", "は", prev_surface="私") == "わ"
-    assert normalize_edge_reading("へ", "へ", prev_surface="東京") == "え"
-    assert normalize_edge_reading("はな", "はな") == "はな"
-    assert normalize_edge_reading("歯", "は") == "は"
-    # char-level kana runs carry no word-boundary signal: a standalone kana
-    # は is more often word-internal (はんせん) than a particle, and the mora
-    # ASR emits orthographic ha anyway
-    assert normalize_edge_reading("は", "は") == "は"
-    assert normalize_edge_reading("は", "は", prev_surface="に") == "は"
+    sample = "私は東京へ行く " * 12
+    spans = [(offset + start, offset + end) for offset in range(0, len(sample), 8)
+             for start, end in ((0, 1), (1, 2), (2, 4), (4, 5), (5, 7))]
+    original_score = runtime.score
+    windows = []
+    cursor = 0
+
+    def checked_score(text, edges):
+        nonlocal cursor
+        windows.append(text)
+        offset = sample.index(text, cursor)
+        cursor = offset + len(text)
+        assert len(text) <= SEQ_LEN
+        for edge in edges:
+            assert any(start <= offset + edge.start < offset + edge.end <= end
+                       for start, end in spans)
+        return original_score(text, edges)
+
+    monkeypatch.setattr(runtime, "score", checked_score)
+    words = runtime.predict_words(sample)
+    assert len(windows) > 1
+    assert [word["surface"] for word in words] == ["私", "は", "東京", "へ", "行く"] * 12
+    assert all(word["readings"] for word in words)
+
+
+def test_particle_candidates_use_unidic_context(runtime):
+    words = runtime.predict_words("私は東京へ行く")
+    readings = {word["surface"]: [kana for kana, _ in word["readings"]] for word in words}
+    assert readings["は"][:2] == ["わ", "は"]
+    assert readings["へ"][:2] == ["え", "へ"]
+    assert runtime.predict_words("はな")[0]["readings"][0][0] == "はな"
 
 
 def test_analyze_lyric_text_keeps_kana_and_romaji_aligned(runtime):
@@ -84,7 +101,7 @@ def test_particle_rewrite_applies_only_in_word_context(runtime):
     # full-text conversion: the kanji word edge before は marks the boundary,
     # so the particle still reads as わ
     assert g2p.convert("私は") == "wa ta shi wa"
-    # unspaced kana text is read char-by-char: orthographic は throughout
+    # Matching unspaced kana keeps は literal even if MeCab assigns a particle.
     kana, romaji = g2p.analyze_lyric_text("くらぶはんせん")
     assert "ha n se n" in " ".join(romaji)
 
@@ -100,20 +117,21 @@ def test_ja_reference_lyric_lists_stay_aligned():
 
 
 @requires_tifa
-def test_tifa_converter_claims_kanji_runs():
+def test_tifa_converter_claims_complete_japanese_runs():
     from inference.TiFA.japanese_onnx import JapaneseOnnxConverter
 
     conv = JapaneseOnnxConverter(
         dict_path=str(TIFA_MODEL_DIR / "dictionaries" / "japanese_dict_full.txt")
     )
     assert conv.find("普通の世界") == (0, 5)
-    assert conv.find("お母さん") == (1, 4)
-    assert conv.find("あいしてる") is None
+    assert conv.find("お母さん") == (0, 4)
+    assert conv.find("あいしてる") == (0, 5)
+    assert conv.find("12年") == (0, 3)
     assert conv.find("hello") is None
 
 
 @requires_tifa
-def test_tifa_converter_emits_word_per_edge_with_kana_scripts():
+def test_tifa_converter_emits_unidic_words_with_kana_scripts():
     from inference.TiFA.g2p.encoding import encode_paths
     from inference.TiFA.japanese_onnx import JapaneseOnnxConverter
 
@@ -130,7 +148,7 @@ def test_tifa_converter_emits_word_per_edge_with_kana_scripts():
             assert group.script and group.phonemes
     # scripts carry kana for per-mora display; phonemes are in-vocab CV pairs
     ordinary = next(word for word in words if word.text == "普通")
-    assert [group.script for group in ordinary.readings[0].paths[0]] == ["ふ", "つ", "う"]
+    assert [group.script for group in ordinary.readings[0].paths[0]] == ["ふ", "つ"]
 
     for word in words:
         word.language = "ja"
@@ -159,30 +177,48 @@ def test_tifa_converter_beams_reading_candidates():
     by_text = {word.text: word for word in words}
     assert len(by_text["私"].readings) >= 2, "polyphone must carry candidates"
     assert [group.script for group in by_text["私"].readings[0].paths[0]] == ["わ", "た", "し"]
-    assert len(by_text["行"].readings) >= 2, "okurigana stem must carry candidates"
-    assert [group.script for group in by_text["行"].readings[0].paths[0]] == ["い"]
+    assert [word.text for word in words] == ["私", "は", "東京", "へ", "行く"]
+    assert [group.script for group in by_text["行く"].readings[0].paths[0]] == ["い", "く"]
     assert [group.script for group in by_text["は"].readings[0].paths[0]] == ["わ"]
     assert [group.script for group in by_text["へ"].readings[0].paths[0]] == ["え"]
 
 
 @requires_tifa
-def test_tifa_converter_expands_katakana_long_vowels():
+def test_tifa_converter_uses_contextual_reading_and_skips_long_marks():
     from inference.TiFA.japanese_onnx import JapaneseOnnxConverter
 
     conv = JapaneseOnnxConverter(
         dict_path=str(TIFA_MODEL_DIR / "dictionaries" / "japanese_dict_full.txt")
     )
     words = conv.convert("東京タワー")
-    by_text = {word.text: word for word in words}
-    # the runtime splits unknown katakana per character (タ/ワ/ー); the ー
-    # edge must become the preceding mora's vowel, never dropped
-    tower_moras = []
-    for kana in ("タ", "ワ", "ー"):
-        word = by_text.get(kana)
-        if word is None:
-            continue
-        tower_moras.extend(group.script for group in word.readings[0].paths[0])
-    assert tower_moras == ["タ", "ワ", "あ"]
+    assert [word.text for word in words] == ["東京", "タワー"]
+    assert [group.script for group in words[0].readings[0].paths[0]] == ["と", "きょ"]
+    assert [group.script for group in words[1].readings[0].paths[0]] == ["た", "わ"]
+
+
+@requires_tifa
+def test_tifa_converter_preserves_number_counter_pronunciations():
+    from inference.TiFA.japanese_onnx import JapaneseOnnxConverter
+
+    dictionary = TIFA_MODEL_DIR / "dictionaries" / "japanese_dict_full.txt"
+    words = JapaneseOnnxConverter(str(dictionary)).convert("3人で10月に会う")
+    readings = {word.text: "".join(group.script for group in word.readings[0].paths[0])
+                for word in words}
+    assert readings["3人"] == "さんにん"
+    assert readings["10月"] == "じゅうがつ"
+
+
+def test_tifa_kana_reading_keeps_dictionary_alternatives(tmp_path):
+    from inference.TiFA.japanese_onnx import JapaneseOnnxConverter
+
+    dictionary = tmp_path / "japanese.txt"
+    dictionary.write_text("a\ta\na\tA\n", encoding="utf-8")
+    word, = JapaneseOnnxConverter(str(dictionary)).convert("あー")
+    reading, = word.readings
+    assert [[(group.script, group.phonemes) for group in path] for path in reading.paths] == [
+        [("あ", ["a"])],
+        [("あ", ["A"])],
+    ]
 
 
 @requires_tifa
@@ -197,7 +233,7 @@ def test_factory_prefers_onnx_converter_for_kanji():
     # TiFA's scoring DP polls among them against the audio
     ordinary = next(word for word in words if word.text == "普通")
     assert ordinary.readings
-    assert [group.script for group in ordinary.readings[0].paths[0]] == ["ふ", "つ", "う"]
+    assert [group.script for group in ordinary.readings[0].paths[0]] == ["ふ", "つ"]
 
 
 def test_jag2p_uses_onnx_backend_for_kanji():

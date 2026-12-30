@@ -93,7 +93,8 @@ See [ffmpeg](#ffmpeg) for the alternatives when Homebrew is unavailable.
 | Qwen3-ASR | `models/Qwen3-ASR-1.7B-dml` |
 | Japanese mora ASR | `models/romajiASR` |
 | PinyinASR | `models/pinyinASR` |
-| Japanese G2P kashi-g2p | `models/kashi-g2p-onnx` |
+| Japanese G2P Kashi v1.1.0 | `models/kashi-g2p-onnx-v1.1.0` |
+| UniDic CWJ 2025.12 for Kashi | `models/unidic/2025.12` |
 | RMVPE | `models/RMVPE` |
 
 Paths can be changed in the GUI model settings page.

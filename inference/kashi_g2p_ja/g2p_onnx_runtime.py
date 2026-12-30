@@ -1,20 +1,6 @@
-"""Standalone ONNX runtime for the LAKE-G2P v4 span model (DirectML/CPU).
+"""Kashi ONNX runtime with local UniDic word boundaries (DirectML/CPU).
 
-Self-contained: needs only `onnxruntime-directml` (falls back to CPU) and
-numpy. Reproduces the production inference path byte-for-byte:
-
-  1. candidate graph  = unified lexicon pack (alnum + number rules + prefix
-     scan) + COPY, then the CompositeProvider chain (rendaku variants,
-     dedup, per-span cap 16 / total cap 256, okurigana / rendaku filters,
-     path repair, kun-stem derivation)
-  2. features         = BERT char ids, IDS components, char types, per-edge
-     reading tokens, source ids, priors, prior-pack ids
-  3. scoring          = model.onnx (edge scores; L=64/R=64 static, edges dynamic)
-  4. decoding         = locked-edge filter + morphosyntactic penalties +
-     exact semi-Markov Viterbi (0th order), windowed for long lines
-
-CLI (mirrors scripts/transcribe_txt.py):
-    python g2p_onnx_runtime.py -i input.txt -o output.json [--cpu]
+CLI: python inference/kashi_g2p_ja/g2p_onnx_runtime.py -i input.txt -o output.json [--cpu]
 """
 
 from __future__ import annotations
@@ -27,18 +13,22 @@ import re
 import sys
 import time
 import unicodedata
+from collections import defaultdict
+from heapq import nlargest
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 
-try:
-    import onnxruntime as ort
-except ImportError as exc:  # pragma: no cover
-    raise SystemExit("pip install onnxruntime-directml numpy") from exc
-
 HERE = Path(__file__).resolve().parent
 PROJECT_ROOT = HERE.parents[1]
-DEFAULT_MODEL_DIR = PROJECT_ROOT / "models" / "kashi-g2p-onnx"
+if not __package__:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from inference.ja_onnx_g2p import DEFAULT_MODEL_PATH
+from inference.kashi_g2p_ja.segmentation import UNIDIC_DIR, Word, segment
+
+DEFAULT_MODEL_DIR = PROJECT_ROOT / DEFAULT_MODEL_PATH
 RESOURCES = DEFAULT_MODEL_DIR / "resources" if (DEFAULT_MODEL_DIR / "resources").exists() else (HERE / "resources")
 SEQ_LEN = 64
 READING_LEN = 64
@@ -60,10 +50,14 @@ def normalize_surface(text: str) -> str:
 
 
 def hira(text: str) -> str:
-    text = unicodedata.normalize("NFKC", text)
     return "".join(
-        chr(ord(ch) - 0x60) if 0x30A1 <= ord(ch) <= 0x30F6 else ch for ch in text
+        chr(ord(ch) - 0x60) if 0x30A1 <= ord(ch) <= 0x30F6 else {"ヽ": "ゝ", "ヾ": "ゞ"}.get(ch, ch)
+        for ch in text
     )
+
+
+def _is_reading(reading: str) -> bool:
+    return bool(reading) and all("ぁ" <= ch <= "ゖ" or ch in "ーゝゞ゜ゟヿヷヸヹヺ" for ch in hira(reading))
 
 
 def is_kanji(ch: str) -> bool:
@@ -372,7 +366,6 @@ class UnifiedLexicon:
         return [(r, src, p, c)]
 
     def build(self, text: str) -> list[Edge]:
-        text = normalize_surface(text)
         n = len(text)
         edges: list[Edge] = []
         seen: set[tuple[int, int, str]] = set()
@@ -402,7 +395,8 @@ class UnifiedLexicon:
                                                       prefix, r, src, p, c))
                         break
 
-        if self.use_rules:
+        # Keep Vocal2Midi's number and acronym readings for mixed-script input.
+        if self.use_rules and re.search(r"[A-Za-z0-9]", text):
             for e in NumberRules.build(text):
                 if (e.start, e.end, e.reading) not in seen:
                     seen.add((e.start, e.end, e.reading))
@@ -484,29 +478,24 @@ def filter_truncated_okurigana(edges: list[Edge], text: str) -> list[Edge]:
     return filtered
 
 
-def filter_rendaku_traps(edges: list[Edge]) -> list[Edge]:
-    by_span: dict[tuple[int, int], list[int]] = {}
-    for index, edge in enumerate(edges):
-        by_span.setdefault((edge.start, edge.end), []).append(index)
-    drop: set[int] = set()
-    for indices in by_span.values():
-        readings = {edges[i].reading for i in indices
-                    if edges[i].source in _WORD_SOURCES}
+def _downweight_unvoiced_readings(edges: list[Edge]) -> None:
+    by_span = defaultdict(list)
+    for edge in edges:
+        if edge.source in _WORD_SOURCES:
+            by_span[edge.start, edge.end].append(edge)
+    for alternatives in by_span.values():
+        readings = {edge.reading for edge in alternatives}
         if len(readings) < 2:
             continue
-        for i in indices:
-            edge = edges[i]
-            if edge.source not in _WORD_SOURCES or edge.locked:
+        for edge in alternatives:
+            if edge.locked:
                 continue
             reading = edge.reading
             for k in range(1, len(reading)):
                 voiced = _DAKUTEN.get(reading[k]) or _HANDAKU.get(reading[k])
                 if voiced and reading[:k] + voiced + reading[k + 1:] in readings:
-                    drop.add(i)
+                    edge.prior = max(0.0, edge.prior - 0.2)
                     break
-    if not drop:
-        return edges
-    return [edge for index, edge in enumerate(edges) if index not in drop]
 
 
 def _has_complete_path(edges: list[Edge], length: int) -> bool:
@@ -606,19 +595,19 @@ def prune(edges: list[Edge], text: str) -> list[Edge]:
     copies = [e for e in keep
               if (e.start, e.end, e.reading, e.source) in mandatory]
     others = [e for e in keep if e not in copies]
-    keep = copies + sorted(others, key=_prune_key)[:MAX_EDGES]
     copy_keys = {(e.start, e.end, e.reading, e.source)
-                 for e in keep if e.source == "copy"}
+                 for e in copies}
     for edge in copy_edges(text):
         key = (edge.start, edge.end, edge.reading, edge.source)
         if key not in copy_keys:
-            keep.append(edge)
-            copy_keys.add(key)
-    return keep
+            copies.append(edge)
+    return copies + sorted(others, key=_prune_key)[:max(0, MAX_EDGES - len(copies))]
 
 
-def build_edges(text: str, lexicon: UnifiedLexicon) -> list[Edge]:
-    text = normalize_surface(text)
+def build_edges(text: str, lexicon: UnifiedLexicon, *,
+                word_spans: list[tuple[int, int]] | None = None) -> list[Edge]:
+    if word_spans is None:
+        text = normalize_surface(text)
     edges = lexicon.build(text)
     edges = expand_word_variants(edges, text)
     unique: dict[tuple, Edge] = {}
@@ -626,12 +615,21 @@ def build_edges(text: str, lexicon: UnifiedLexicon) -> list[Edge]:
         old = unique.get(edge.key())
         if old is None or _rank(edge) > _rank(old):
             unique[edge.key()] = edge
-    result = list(unique.values())
-    result = prune(result, text)
+    result = prune(list(unique.values()), text)
     result = filter_truncated_okurigana(result, text)
-    result = filter_rendaku_traps(result)
+    _downweight_unvoiced_readings(result)
     result = repair_complete_path(result, text)
     result = derive_okurigana_stems(result, text)
+    if len(result) > MAX_EDGES:
+        copies = [edge for edge in result if edge.source == "copy"]
+        others = sorted((edge for edge in result if edge.source != "copy"), key=_prune_key)
+        result = copies + others[:max(0, MAX_EDGES - len(copies))]
+    if word_spans is not None:
+        owners = [-1] * len(text)
+        for index, (start, end) in enumerate(word_spans):
+            owners[start:end] = [index] * (end - start)
+        result = [edge for edge in result
+                  if owners[edge.start] >= 0 and owners[edge.start] == owners[edge.end - 1]]
     return sorted(result,
                   key=lambda e: (e.start, e.end, -e.prior, e.reading, e.source))
 
@@ -768,6 +766,42 @@ def decode_viterbi(scores, edges: list[Edge], length: int):
     return indices_out, best_total
 
 
+def _word_beam(edges: list[tuple[Edge, float]], start: int, end: int,
+               width: int) -> list[tuple[float, str]]:
+    outgoing = defaultdict(list)
+    for edge, score in edges:
+        if math.isfinite(score):
+            outgoing[edge.start].append((edge, score))
+    beams = defaultdict(list, {start: [(0.0, "")]})
+    for position in range(start, end):
+        for score, reading in nlargest(width, beams.pop(position, ()), key=lambda row: row[0]):
+            for edge, edge_score in outgoing[position]:
+                beams[edge.end].append((score + edge_score, reading + edge.reading))
+    readings = {}
+    for score, reading in nlargest(width, beams[end], key=lambda row: row[0]):
+        readings.setdefault(reading, score)
+    return [(score, reading) for reading, score in readings.items()]
+
+
+def _word_windows(words: list[Word], length: int):
+    """Keep source context in each window, cutting at word boundaries if possible."""
+    start = first = 0
+    while start < length:
+        end = min(start + SEQ_LEN, length)
+        parts = []
+        index = first
+        while index < len(words) and words[index].start < end:
+            word = words[index]
+            if word.end > end and word.start > start:
+                end = word.start
+                break
+            parts.append((word, max(start, word.start), min(end, word.end)))
+            index += 1
+        yield start, end, parts
+        first = index - 1 if parts and parts[-1][0].end > end else index
+        start = end
+
+
 # ---------------------------------------------------------------- windows
 
 
@@ -884,14 +918,15 @@ def _load_resources(resources_dir: Path | None = None):
 
 class G2POnnxRuntime:
     def __init__(self, model_dir: str | Path | None = None, *, prefer_dml: bool = True,
-                 model_file: str = "model.onnx"):
+                 model_file: str = "model.onnx", unidic_dir: str | Path = UNIDIC_DIR):
+        import onnxruntime as ort
+
         resolved_dir = Path(model_dir) if model_dir else DEFAULT_MODEL_DIR
-        if not resolved_dir.exists():
-            legacy_dir = PROJECT_ROOT / "models" / "ja_g2p_onnx"
-            if legacy_dir.exists():
-                resolved_dir = legacy_dir
         self.model_dir = resolved_dir
-        resources_dir = resolved_dir / "resources" if (resolved_dir / "resources").exists() else resolved_dir
+        self.unidic_dir = Path(unidic_dir).resolve()
+        resources_dir = resolved_dir
+        if not (resources_dir / BUNDLE_NAME).is_file():
+            resources_dir = resolved_dir / "resources"
         table, prior, components, vocab = _load_resources(resources_dir)
         self.table = table
         self.prior_index = prior
@@ -906,10 +941,15 @@ class G2POnnxRuntime:
             if prefer_dml and "DmlExecutionProvider" in providers \
             else ["CPUExecutionProvider"]
         model_path = resolved_dir / model_file
-        self.session = ort.InferenceSession(str(model_path), providers=use)
+        options = ort.SessionOptions()
+        if use[0] == "DmlExecutionProvider":
+            options.enable_mem_pattern = False
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        self.session = ort.InferenceSession(str(model_path), sess_options=options, providers=use)
         self.provider_name = self.session.get_providers()[0]
         self.input_names = [i.name for i in self.session.get_inputs()]
         self._reading_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._score_lock = Lock()
 
     def _features(self, text: str):
         unk = self.unk_id
@@ -959,6 +999,7 @@ class G2POnnxRuntime:
             mask[0, index] = True
             source_ids[0, index] = SOURCE_TO_ID.get(edge.source, 7)
             prior[0, index] = edge.prior
+            locked[0, index] = edge.locked
             pack_ids[0, index] = self.prior_index.get(
                 (edge.surface, edge.reading), 0)
             ids_row, mask_row = self._reading_tokens(edge.reading)
@@ -978,38 +1019,90 @@ class G2POnnxRuntime:
                      component_ids=components, char_type_ids=char_types)
         # kashi-g2p v1.1.0+ models dropped the component_ids input.
         feeds = {name: value for name, value in feeds.items() if name in self.input_names}
-        scores = self.session.run(["edge_scores"], feeds)[0]
+        # DirectML requires serialized runs on the same session.
+        with self._score_lock:
+            scores = self.session.run(["edge_scores"], feeds)[0]
         return scores[0][:len(edges)]
+
+    def predict_words(self, text: str, *, beam_size: int = 16) -> list[dict]:
+        """Return ranked kana candidates for each fixed UniDic word."""
+        return self._predict_words(normalize_surface(text), beam_size)[0]
+
+    def _predict_words(self, text: str, beam_size: int) -> tuple[list[dict], list[dict]]:
+        if not text.strip():
+            return [], []
+        words = [word for word in self.segment_words(text)
+                 if any(ch.isalnum() for ch in word.surface) or _is_reading(word.surface)]
+        candidates, windows = self.score_words(text, words, beam_size=beam_size)
+        result = []
+        for word, ranked in zip(words, candidates):
+            scores = {hira(reading): score for score, reading in reversed(ranked)}
+            literal = hira(word.surface)
+            pron = hira(word.pronunciation)
+            first = [pron] if word.particle and literal in ("は", "へ") else []
+            if _is_reading(literal):
+                first.append(literal)
+            ordered = dict.fromkeys([*first, *(hira(reading) for _, reading in ranked), pron])
+            readings = [(reading, scores.get(reading, 0.0))
+                        for reading in ordered if _is_reading(reading)][:beam_size]
+            result.append({"start": word.start, "end": word.end, "surface": word.surface,
+                           "readings": readings})
+        return result, windows
+
+    def segment_words(self, text: str) -> list[Word]:
+        return segment(text, self.unidic_dir, _COUNTER_SURFACES)
+
+    def score_words(self, text: str, words: list[Word], *,
+                    beam_size: int = 16) -> tuple[list[list[tuple[float, str]]], list[dict]]:
+        """Score whole-word candidate spellings without replacing them with UniDic pronunciations."""
+        candidates = {}
+        windows = []
+        for start, end, parts in _word_windows(words, len(text)):
+            if not parts:
+                continue
+            window = text[start:end]
+            spans = [(left - start, right - start) for _, left, right in parts]
+            edges = build_edges(window, self.lexicon, word_spans=spans)
+            scores = self.score(window, edges)
+            windows.append({"start": start, "end": end})
+            for (word, part_start, part_end), (left, right) in zip(parts, spans):
+                scored = [(edge, float(score)) for edge, score in zip(edges, scores)
+                          if left <= edge.start < edge.end <= right]
+                readings = _word_beam(scored, left, right, beam_size)
+                if part_start > word.start or part_end < word.end:
+                    readings = readings[:2]
+                previous = candidates.get(word, [(0.0, "")])
+                candidates[word] = nlargest(
+                    beam_size,
+                    ((a + b, prefix + suffix) for a, prefix in previous for b, suffix in readings),
+                    key=lambda row: row[0],
+                )
+
+        result = []
+        for word in words:
+            ranked = candidates[word]
+            if word.surface[0] in "0123456789" and len(word.surface) <= SEQ_LEN:
+                # Digits are a local extension. Prefer the rule for a complete
+                # numeral or counter over an acronym reading of the digits.
+                exact = {edge.reading for edge in NumberRules.build(word.surface)
+                         if edge.start == 0 and edge.end == len(word.surface)}
+                ranked = sorted(ranked, key=lambda candidate: candidate[1] not in exact)
+            result.append(ranked)
+        return result, windows
 
     def predict(self, text: str) -> dict:
         text = normalize_surface(text)
-        if not text:
-            return {"text": text, "reading": "", "edges": [], "score": 0.0,
-                    "windows": []}
-        global_edges = build_edges(text, self.lexicon)
-        windows = safe_windows(text, global_edges)
-        readings = []
-        stitched = []
-        total_score = 0.0
-        window_info = []
-        for start, end in windows:
-            local = local_edges(text, global_edges, start, end)
-            local_text = text[start:end]
-            scores = self.score(local_text, local)
-            indices, score = decode_viterbi(scores, local, len(local_text))
-            total_score += score
-            readings.append("".join(local[i].reading for i in indices))
-            for i in indices:
-                edge = local[i]
-                stitched.append({"start": edge.start + start,
-                                 "end": edge.end + start,
-                                 "surface": edge.surface,
-                                 "reading": edge.reading,
-                                 "source": edge.source,
-                                 "locked": edge.locked})
-            window_info.append({"start": start, "end": end})
-        return {"text": text, "reading": "".join(readings), "edges": stitched,
-                "score": total_score, "windows": window_info}
+        words, windows = self._predict_words(text, 16)
+        edges = []
+        score = 0.0
+        for word in words:
+            word = word.copy()
+            candidates = word.pop("readings")
+            reading, value = candidates[0] if candidates else (word["surface"], 0.0)
+            edges.append(dict(word, reading=reading, source="kashi", locked=False))
+            score += value
+        return {"text": text, "reading": "".join(edge["reading"] for edge in edges),
+                "edges": edges, "score": score, "windows": windows}
 
 
 def main() -> None:

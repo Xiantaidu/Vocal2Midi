@@ -18,4 +18,5 @@ soundfile
 textgrid
 tqdm
 pyopenjtalk
+fugashi>=1.3,<2
 opencc-python-reimplemented

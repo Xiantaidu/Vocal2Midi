@@ -1,5 +1,6 @@
 import re
 import logging
+import unicodedata
 
 logger = logging.getLogger(__name__)
 
@@ -138,13 +139,20 @@ class JaG2p:
     def _normalize_text(text):
         return re.sub(r'\s+', ' ', str(text or '')).strip()
 
-    @staticmethod
-    def split_input_string_no_regex(input_str):
+    def split_input_string_no_regex(self, input_str):
+        input_str = unicodedata.normalize("NFKC", input_str)
         result = []
         position = 0
         while position < len(input_str):
             current_char = input_str[position]
-            if is_letter(current_char) or is_special_letter(current_char):
+            if self.engine != "pyopenjtalk" and (is_japanese_char(current_char) or is_numeric_like(current_char)):
+                start = position
+                while position < len(input_str) and (
+                    is_japanese_char(input_str[position]) or is_numeric_like(input_str[position])
+                ):
+                    position += 1
+                result.append(input_str[start:position])
+            elif is_letter(current_char) or is_special_letter(current_char):
                 start = position
                 while position < len(input_str) and (
                     is_letter(input_str[position]) or is_special_letter(input_str[position])
@@ -208,39 +216,35 @@ class JaG2p:
             "kana_moras": kana_moras,
         }]
 
-    def _analyze_japanese_segment(self, segment):
+    def _analyze_japanese_segment(self, segment, *, literal_particles=False):
         normalized_segment = self._normalize_text(segment)
         if not normalized_segment:
             return []
 
-        # kashi-g2p-onnx (LAKE-G2P v5) first when selected: transformer-disambiguated kana
-        # readings per word edge, no 775MB UniDic needed.
+        # Match lyrics using the first candidate from the shared Kashi runtime.
         if self.engine not in {"pyopenjtalk"}:
             runtime = _get_onnx_runtime(self.model_dir)
             if runtime is not None:
                 try:
-                    from inference.ja_onnx_g2p import normalize_edge_reading
-                    predicted = runtime.predict(normalized_segment)
+                    words = runtime.predict_words(normalized_segment)
                     analysis = []
-                    prev_surface = None
-                    for edge in predicted["edges"]:
-                        surface = edge["surface"]
-                        reading = edge["reading"]
+                    for word in words:
+                        surface = word["surface"]
+                        if not word["readings"]:
+                            analysis = []
+                            break
+                        reading = word["readings"][0][0]
+                        if literal_particles and surface in ("は", "へ"):
+                            reading = surface
                         if surface == "ー" or reading == "ー":
-                            # A prolonged mark as its own char-level edge repeats
-                            # the previous mora's vowel (mirroring what
-                            # _kata2mora_pairs does for ー inside a single
-                            # reading); an orphan ー with no vowel before it is
-                            # dropped since it has no pronounceable form.
+                            # A standalone long mark repeats the preceding vowel.
                             if analysis and analysis[-1]["moras"]:
                                 last_romaji = analysis[-1]["moras"][-1]
                                 if last_romaji[-1:] in _VOWEL_HIRA:
                                     analysis[-1]["moras"].append(last_romaji[-1])
                                     analysis[-1]["kana_moras"].append(_VOWEL_HIRA[last_romaji[-1]])
                             continue
-                        reading = normalize_edge_reading(surface, reading, prev_surface=prev_surface)
                         analysis.extend(self._parse_pron_to_entry(surface, reading))
-                        prev_surface = surface
                     if analysis:
                         return analysis
                 except Exception as e:
@@ -371,16 +375,8 @@ class JaG2p:
         """Kana moras + index-aligned romaji moras from one analysis pass.
 
         Both lists are derived from the same mora pairs, so they stay 1:1 even
-        where one token expands to several moras (ICBM -> a i shi i bi i e mu):
-        the lyric matcher indexes the kana list by phonetic position, and a
-        length mismatch silently desynchronizes every later token. Digraph
-        halves from char-level kana edges are re-merged via the katakana table
-        (し+ょ -> しょ/sho, not shi+yo), prolonged marks repeat the preceding
-        vowel (ラーメン -> ra i me n), particle は/へ keep the orthographic
-        reading for standalone kana edges (the mora ASR emits orthographic ha
-        too, and a char-level は is more often word-internal -- はんせん --
-        than a particle), and latin words resolve through the model's alnum
-        table instead of leaking a raw non-phoneme token into the .lab.
+        where one token expands to several moras. The lyric matcher indexes
+        the kana list by phonetic position.
         """
         pairs = []
         for token in self.split_input_string_no_regex(self._normalize_text(text)):
@@ -390,6 +386,9 @@ class JaG2p:
                 # (ICBM -> あいしーびーえむ); unknown words fall back to the
                 # legacy passthrough below.
                 entries = self._analyze_japanese_segment(token)
+            elif self.engine != "pyopenjtalk" and all(is_kana(ch) for ch in token):
+                # Unspaced mora ASR can produce kana that look like particles.
+                entries = self._analyze_japanese_segment(token, literal_particles=True)
             if not entries:
                 entries = self._analyze_token(token, convert_number=convert_number)
             for item in entries:

@@ -22,6 +22,22 @@ def test_get_model_copy_plan_uses_onnx_rmvpe_only():
     assert plan[0].kind == "file"
 
 
+def test_portable_copies_japanese_resources_and_notices(monkeypatch, tmp_path):
+    project = tmp_path / "source"
+    monkeypatch.setattr(build_portable, "PROJECT_ROOT", project)
+    for name, files in build_portable.JAPANESE_ASSET_FILES.items():
+        directory = project / build_portable.MODEL_SPECS[name][0]
+        for file in files:
+            path = directory / file
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(file, encoding="utf-8")
+
+    output = tmp_path / "portable"
+    build_portable.copy_models(output, ["kashi", "unidic"])
+    assert (output / "models/kashi-g2p-onnx-v1.1.0/THIRD_PARTY_NOTICES.md").is_file()
+    assert (output / "models/unidic/2025.12/license/BSD").is_file()
+
+
 def test_write_launcher_creates_both_cli_launchers(tmp_path):
     build_portable.write_launcher(tmp_path, runtime_mode_used="copy")
 

@@ -134,7 +134,7 @@ A batch shares one ASR worker process, so the ASR model is loaded once when at l
 | `--asr-model DIR` | `models/Qwen3-ASR-1.7B-dml` |
 | `--phoneme-asr-model DIR` | `models/romajiASR` |
 | `--pinyin-asr-model DIR` | `models/pinyinASR` |
-| `--kashi-g2p-model DIR` | `models/kashi-g2p-onnx` |
+| `--kashi-g2p-model DIR` | `models/kashi-g2p-onnx-v1.1.0` |
 | `--rmvpe-model PATH` | `models/RMVPE` |
 
 Only model paths required by the selected language, engines, and output formats are validated.

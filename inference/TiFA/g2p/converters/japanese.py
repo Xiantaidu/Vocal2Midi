@@ -1,7 +1,6 @@
 """Japanese kana and MeCab G2P converters with shared pronunciation rules."""
 
 from itertools import product
-from pathlib import Path
 
 from ..registry import converter
 from .base import Converter, G2PConversionError, G2PGroup, G2PPath, G2PReading, G2PWord
@@ -10,7 +9,7 @@ from .text import SMALL_KANA, find_run, is_kana
 
 # Hiragana-only romaji table, derived from cpp-kana's kanaToRomajiMap.
 # Katakana is converted to hiragana before lookup.
-_KANA_TO_ROMAJI: dict[str, str] = {
+_BASE_KANA_TO_ROMAJI: dict[str, str] = {
     # ---- sokuon ----
     "っ": "cl",
     # ---- gojuon ----
@@ -67,6 +66,10 @@ _KANA_TO_ROMAJI: dict[str, str] = {
     "ゔぁ": "va", "ゔぃ": "vi", "ゔぇ": "ve", "ゔぉ": "vo",
     # ---- special ----
     "を": "o",
+}
+
+_KANA_TO_ROMAJI: dict[str, str] = {
+    **_BASE_KANA_TO_ROMAJI,
     # ---- Vocal2Midi: lexicon-coverage additions (ja_g2p pack readings) ----
     "ぁぅ": "au",
     "あぁ": "aa",
@@ -348,8 +351,7 @@ class JapaneseMecabConverter(Converter):
     MeCab supplies only kana pronunciations (UniDic's ``pron`` field).
     Romaji, phoneme groups, dictionary alternatives and long vowels are
     handled by :class:`JapaneseKanaConverter` without additional rules.
-    The full PyPI ``unidic`` dictionary is loaded on first conversion and
-    downloaded automatically if it has not been installed yet.
+    The configured local UniDic dictionary is loaded on first conversion.
     """
 
     def __init__(
@@ -383,37 +385,10 @@ class JapaneseMecabConverter(Converter):
         return find_run(text, _is_japanese_char)
 
     def _get_tagger(self):
-        if self._tagger is not None:
-            return self._tagger
-        try:
-            import fugashi
-            import unidic
-            from unidic.download import download_version
-        except ModuleNotFoundError as exc:
-            if exc.name not in ("fugashi", "unidic"):
-                raise
-            raise ImportError(
-                "japanese-mecab requires optional dependencies. Install them with: "
-                'python -m pip install "fugashi>=1.3,<2" "unidic>=1.1,<2"'
-            ) from exc
-        if self._unidic_dir is None:
-            dicdir = Path(unidic.DICDIR)
-            required = (dicdir / "sys.dic", dicdir / "mecabrc")
-            if not all(path.is_file() for path in required):
-                # Serialize first-use downloads across spawned workers.
-                import filelock  # optional dependency, MeCab dict download only
+        if self._tagger is None:
+            from inference.kashi_g2p_ja.segmentation import UNIDIC_DIR, create_unidic_tagger
 
-                with filelock.FileLock(str(dicdir.parent / "download.lock")):
-                    if not all(path.is_file() for path in required):
-                        download_version()
-        else:
-            dicdir = Path(self._unidic_dir)
-        # Explicit paths avoid system MeCab dictionaries and support spaces
-        # in Windows environment paths.
-        dicdir = dicdir.resolve()
-        self._tagger = fugashi.Tagger(
-            f'-r "{(dicdir / "mecabrc").as_posix()}" -d "{dicdir.as_posix()}"'
-        )
+            self._tagger = create_unidic_tagger(self._unidic_dir or UNIDIC_DIR)
         return self._tagger
 
     def _pronunciations(self, word: str) -> list[str]:

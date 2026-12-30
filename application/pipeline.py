@@ -1,5 +1,6 @@
 import os
 
+from inference.ja_onnx_g2p import resolve_ja_model_dir
 from inference.API.asr_api import AsrSubprocessSession
 from inference.pipeline.auto_lyric_hybrid import auto_lyric_hybrid_pipeline
 from inference.pipeline.lyric_alignment import (
@@ -67,7 +68,7 @@ def _validate_model_paths(cfg: PipelineConfig) -> None:
             required_paths.append(("HubertFA model dir", cfg.hfa_model_dir))
         required_paths.extend(_required_asr_paths(cfg))
         if lang == "ja" and str(cfg.japanese_g2p_engine or "").strip().lower() == "kashi-g2p-onnx" and cfg.kashi_g2p_model_path:
-            required_paths.append(("kashi-g2p model path", cfg.kashi_g2p_model_path))
+            required_paths.append(("kashi-g2p model path", str(resolve_ja_model_dir(cfg.kashi_g2p_model_path))))
 
     # Pitch curves need RMVPE; fail early rather than mid-run in RmvpeTranscriber.
     wants_pitch_curve = cfg.output_pitch_curve and any(

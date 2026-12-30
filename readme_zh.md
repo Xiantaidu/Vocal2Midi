@@ -16,7 +16,7 @@ Vocal2Midi 是一个桌面工具与推理流水线，用于将人声音频转换
 - 支持中文、日文、英文和粤语歌词处理
 - 可选择两套强制对齐引擎：默认 **TiFA** 和 **HubertFA**
 - 多种 ASR 引擎：Qwen3-ASR、RomajiASR 和轻量级 PinyinASR
-- 可选择日文 G2P 引擎：用于 TiFA 的 **kashi-g2p-onnx**（支持候选束搜索）以及 **pyopenjtalk**
+- 可选择日文 G2P 引擎：使用本地 UniDic 分词的 **kashi-g2p-onnx**，以及 **pyopenjtalk**
 - 智能节奏量化引擎，可配置量化步长
 - 现代 Fluent GUI 工作流，支持多文件批处理和实时深色/浅色主题
 - 无头批处理 CLI [`auto_lyric_cli.py`](scripts/auto_lyric_cli.py) 和文件夹切片 CLI [`slice_asr_cli.py`](scripts/slice_asr_cli.py)
@@ -105,7 +105,8 @@ pip install -r requirements.txt
 | Qwen3-ASR | `models/Qwen3-ASR-1.7B-dml` |
 | 日文 Mora ASR | `models/romajiASR` |
 | PinyinASR | `models/pinyinASR` |
-| 日文 G2P kashi-g2p | `models/kashi-g2p-onnx` |
+| 日文 G2P Kashi v1.1.0 | `models/kashi-g2p-onnx-v1.1.0` |
+| Kashi 使用的 UniDic CWJ 2025.12 | `models/unidic/2025.12` |
 | RMVPE | `models/RMVPE` |
 
 可以在 GUI 设置面板中修改这些路径。

@@ -16,7 +16,7 @@ Vocal2Midi is a desktop tool and inference pipeline for turning vocal audio into
 - Chinese, Japanese, English, and Cantonese lyric handling
 - Selectable dual forced-alignment engines: default **TiFA** and **HubertFA**
 - Multiple ASR engines: Qwen3-ASR, RomajiASR, and lightweight PinyinASR
-- Selectable Japanese G2P engines: **kashi-g2p-onnx** with candidate beam search for TiFA, and **pyopenjtalk**
+- Selectable Japanese G2P engines: **kashi-g2p-onnx** with local UniDic segmentation, and **pyopenjtalk**
 - Smart rhythmic quantization engine with configurable quantization steps
 - Modern Fluent GUI workflow with multi-file batch mode and live dark/light theming
 - Headless batch CLI [`auto_lyric_cli.py`](scripts/auto_lyric_cli.py) and folder slicing CLI [`slice_asr_cli.py`](scripts/slice_asr_cli.py)
@@ -112,7 +112,8 @@ By default, the GUI expects models in these locations:
 | Qwen3-ASR | `models/Qwen3-ASR-1.7B-dml` |
 | Japanese mora ASR | `models/romajiASR` |
 | PinyinASR | `models/pinyinASR` |
-| Japanese G2P kashi-g2p | `models/kashi-g2p-onnx` |
+| Japanese G2P Kashi v1.1.0 | `models/kashi-g2p-onnx-v1.1.0` |
+| UniDic CWJ 2025.12 for Kashi | `models/unidic/2025.12` |
 | RMVPE | `models/RMVPE` |
 
 You can change these paths in the GUI settings panel.

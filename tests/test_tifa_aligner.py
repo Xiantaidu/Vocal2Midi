@@ -1,4 +1,4 @@
-import importlib.util
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -48,9 +48,6 @@ def test_run_tifa_fa_end_to_end(tmp_path, model):
 
 
 def test_run_tifa_fa_skips_unencodable_text(tmp_path, model):
-    fugashi_missing = importlib.util.find_spec("fugashi") is None
-    if not fugashi_missing:
-        pytest.skip("fugashi installed; the unencodable fallback path cannot be exercised")
     _write_tone(tmp_path / "chunk_0.wav")
     # 们 is a Chinese-only character: absent from the ja lexicon pack, so no
     # converter can resolve it and the chunk must fall back to pitch-only.
@@ -122,24 +119,31 @@ def test_textgrid_filename_uses_real_chunk_index():
         assert "two" in (out / "Song_002.TextGrid").read_text(encoding="utf-8")
 
 
-def test_run_tifa_fa_kanji_lexicon_text(tmp_path, model):
+def test_run_tifa_fa_selects_complete_japanese_candidates(tmp_path, model):
     if not (MODEL_DIR / "dictionaries" / "ja_lexicon.txz").is_file():
         pytest.skip("ja_lexicon.txz not present")
     _write_tone(tmp_path / "chunk_0.wav", seconds=1.6)
     (tmp_path / "chunk_0.txt").write_text("普通の世界", encoding="utf-8")
 
     from inference.TiFA.aligner import run_tifa_fa
+    from inference.TiFA.g2p_pipeline import build_g2p_pipeline
 
-    pred_dict, display = run_tifa_fa(model, tmp_path, language="ja")
+    pipeline = build_g2p_pipeline(MODEL_DIR)
+    candidates = [
+        {tuple(group.script for group in path) for reading in word.readings for path in reading.paths}
+        for word in pipeline.convert("普通の世界", languages=["ja"])
+    ]
+    pred_dict, display = run_tifa_fa(model, tmp_path, language="ja", g2p_pipeline=pipeline)
 
     assert "chunk_0" in pred_dict
     _, duration, words = pred_dict["chunk_0"]
     # mora-level romaji words paired with kana display tokens; the SP word
     # appended by add_SP consumes no lyric and has no display entry
     romaji = [word.text for word in words if word.text != "SP"]
-    kana = [kana for _romaji, kana in display["chunk_0"]]
-    assert "fu" in romaji and "tsu" in romaji, romaji
-    assert "ふ" in kana and "つ" in kana, kana
+    kana = tuple(kana for _romaji, kana in display["chunk_0"])
+    # The test audio is a sine wave. Any complete path through the word
+    # candidates is valid here, independent of which reading wins the poll.
+    assert any(sum(paths, ()) == kana for paths in product(*candidates))
     assert len(romaji) == len(kana), (romaji, kana)
     starts = [word.start for word in words]
     assert starts == sorted(starts)

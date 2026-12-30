@@ -334,7 +334,7 @@ def test_model_config_engine_choices_and_kashi_g2p(qapp):
     assert hasattr(cfg, "kashi_g2p_model_edit")
 
     assert cfg.japanese_g2p_engine() in ("kashi-g2p-onnx", "pyopenjtalk")
-    assert cfg.model_path("kashi_g2p_model") == "models/kashi-g2p-onnx"
+    assert cfg.model_path("kashi_g2p_model") == "models/kashi-g2p-onnx-v1.1.0"
 
     idx_py = cfg.japanese_g2p_engine_combo.findData("pyopenjtalk")
     assert idx_py >= 0

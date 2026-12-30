@@ -15,6 +15,7 @@ from gui.fluent_compat import (
 )
 from gui.i18n import tr
 from inference.game.runtime_layout import is_stale_legacy_game_default
+from inference.ja_onnx_g2p import DEFAULT_MODEL_PATH, resolve_ja_model_dir
 
 MODEL_ROWS = [
     ("game_model", "game_path"),
@@ -56,7 +57,7 @@ class ModelConfigInterface(ScrollArea):
             "game_model": "models/GAME-1.0-medium-ggml",
             "hfa_model": "models/1218_hfa_model_new_dict",
             "tifa_model": "models/tifa-1.0-onnx",
-            "kashi_g2p_model": "models/kashi-g2p-onnx",
+            "kashi_g2p_model": DEFAULT_MODEL_PATH,
             "asr_model": "models/Qwen3-ASR-1.7B-dml",
             "phoneme_asr_model": "models/romajiASR",
             "pinyin_asr_model": "models/pinyinASR",
@@ -210,10 +211,7 @@ class ModelConfigInterface(ScrollArea):
         if key == "kashi_g2p_model" and not self.settings.contains("kashi_g2p_model"):
             for legacy_key in ("ja_g2p_model", "ja_g2p_onnx_model", "ja_g2p"):
                 if self.settings.contains(legacy_key):
-                    val = str(self.settings.value(legacy_key))
-                    if "ja_g2p" in val and (self.project_root / "models" / "kashi-g2p-onnx").exists():
-                        val = fallback_relative
-                    self.settings.setValue("kashi_g2p_model", val)
+                    self.settings.setValue(key, self.settings.value(legacy_key))
                     break
         raw_value = self.settings.value(key, fallback_relative)
         value = str(raw_value) if raw_value is not None else fallback_relative
@@ -226,9 +224,8 @@ class ModelConfigInterface(ScrollArea):
             # Keep the saved ONNX-era value for an older GUI/CLI rollback;
             # this run uses the native default in its edit field.
             migrated = True
-        if key == "kashi_g2p_model" and ("ja_g2p" in value) and (self.project_root / "models" / "kashi-g2p-onnx").exists():
-            value = fallback_relative
-            self.settings.setValue(key, value)
+        if key == "kashi_g2p_model":
+            value = str(resolve_ja_model_dir(value, project_root=self.project_root))
         p = pathlib.Path(value)
         if p.is_absolute():
             try:

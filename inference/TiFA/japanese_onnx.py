@@ -1,255 +1,179 @@
-"""ja_g2p_onnx converter for TiFA's Japanese chain.
-
-Claims kanji-bearing runs and reads them with the LAKE-G2P v5 ONNX model
-(``models/ja_g2p_onnx``). The adapter drives the base runtime's own
-building blocks (``build_edges`` candidate graph, ``score`` edge scoring,
-``decode_viterbi`` exact best path) plus a beam search over the same
-scored graph, so every canonical word span carries a ranked pool of
-candidate readings. Per the TiFA design the per-word candidates are then
-polled by the pronunciation-scoring DP against the actual audio — the
-model's contextual scores order the candidates, the audio picks one.
-
-Each reading converts through the standard two-phase (kana -> romaji ->
-DiffSinger Japanese dictionary) with group scripts carrying kana
-characters for the per-mora romaji/kana display tokens. Long-vowel marks
-(ー) inside a reading expand to the preceding mora's vowel (タワー ->
-ta wa a); a standalone ー edge repeats the previous word's vowel.
-
-Particle edges (surface exactly は/へ) are normalized to わ/え — the model
-segments particles into standalone word edges, so the surface match is
-reliable.
-"""
+"""Convert Kashi readings to TiFA paths compatible with G2pFlow 0.5.1."""
 from __future__ import annotations
 
-import logging
-import math
+from dataclasses import dataclass
+from itertools import product
 
-from inference.ja_onnx_g2p import (
-    get_ja_onnx_runtime,
-    get_ja_onnx_runtime_module,
-    normalize_edge_reading,
+from inference.ja_onnx_g2p import get_ja_onnx_runtime
+from inference.kashi_g2p_ja.g2p_onnx_runtime import hira, normalize_surface
+from inference.kashi_g2p_ja.segmentation import Word
+from inference.TiFA.g2p.converters.base import (
+    Converter, G2PConversionError, G2PGroup, G2PReading, G2PWord,
 )
-from inference.TiFA.g2p.converters.base import Converter, G2PGroup, G2PReading, G2PWord
-from inference.TiFA.g2p.converters.japanese import (
-    _KANA_TO_ROMAJI,
-    JapaneseKanaConverter,
-    _kata_to_hira,
-)
-from inference.TiFA.g2p.converters.text import split_words
+from inference.TiFA.g2p.converters.dictionary import load_pronunciation_dict
+from inference.TiFA.g2p.converters.japanese import _BASE_KANA_TO_ROMAJI, _is_japanese_char
+from inference.TiFA.g2p.converters.text import find_run, is_kana
 from inference.TiFA.g2p.registry import converter
-from inference.TiFA.japanese_lexicon import _KANJI_RE, kana_reading_to_path
 
-logger = logging.getLogger(__name__)
-
-# Beam-16 is the audited width: the correct reading lies within the beam-16
-# candidate grid (oracle CER 0.776% vs 2.462% top-1, ja_g2p EXPERIMENTS.md
-# §18.1). The per-word cap matches the base runtime's MAX_SPAN_READINGS.
-BEAM_WIDTH = 16  # N-best complete-cover paths kept by the beam search
-MAX_READING_CANDIDATES = 16  # per-word readings handed to TiFA's scoring DP
-
-_VOWEL_KANA = {"a": "あ", "i": "い", "u": "う", "e": "え", "o": "お"}
-_VOWELS = frozenset("aiueo")
-
-
-def _is_claim_char(ch: str) -> bool:
-    """Characters a claimed run may span: kanji, kana, long mark, digits."""
-    return bool(
-        _KANJI_RE.match(ch)
-        or ch == "ー"
-        or ch.isdigit()
-        or (0x3041 <= ord(ch) <= 0x30FF)
-    )
+_BEAM_SIZE = 16
+_ROMAJI_KEYS = {
+    **_BASE_KANA_TO_ROMAJI,
+    "くゎ": "kwa", "ぐゎ": "gwa",
+    "ぢゃ": "ja", "ぢゅ": "ju", "ぢょ": "jo", "ぢぇ": "je",
+    "づぁ": "za", "づぉ": "zo",
+    "ぁ": "a", "ぃ": "i", "ぅ": "u", "ぇ": "e", "ぉ": "o",
+    "ゃ": "ya", "ゅ": "yu", "ょ": "yo", "ゎ": "wa", "ゕ": "ka", "ゖ": "ke",
+    "ゟ": "yo ri", "ヿ": "ko to", "ー": "", "゜": "",
+    "ヷ": "va", "ヸ": "vi", "ヹ": "ve", "ヺ": "vo",
+}
+_VOICED = dict(zip("かきくけこさしすせそたちつてとはひふへほうわゐゑを",
+                   "がぎぐげござじずぜぞだぢづでどばびぶべぼゔヷヸヹヺ"))
+_PLAIN = {voice: plain for plain, voice in _VOICED.items()}
+_PLAIN.update(zip("ぱぴぷぺぽ", "はひふへほ"))
 
 
-def _expand_long_vowel_moras(moras: list[str]) -> list[str]:
-    """Replace ー moras with the preceding mora's vowel kana (タワー -> タワあ).
+@dataclass
+class _KanaUnit:
+    start: int
+    end: int
+    tokens: list[tuple[str, str]]
 
-    っ/ん and a leading ー cannot be extended; those marks are dropped.
-    """
-    out: list[str] = []
-    last_vowel: str | None = None
-    for mora in moras:
-        if mora == "ー":
-            if last_vowel:
-                out.append(_VOWEL_KANA[last_vowel])
+
+def _kana_units(spelling: str) -> list[_KanaUnit]:
+    """Split a reading on romaji dictionary keys and keep their kana labels."""
+    text = hira(spelling)
+    units = []
+    previous_unit = None
+    previous_kana = ""
+    start = 0
+    while start < len(text):
+        char = text[start]
+        if char in "ゝゞ":
+            if previous_unit is None:
+                raise KeyError(char)
+            plain = _PLAIN.get(previous_kana[0], previous_kana[0])
+            initial = _VOICED[plain] if char == "ゞ" else plain
+            previous_kana = initial + previous_kana[1:]
+            previous_unit.tokens.extend((previous_kana, key) for key in _ROMAJI_KEYS[previous_kana].split())
+            previous_unit.end = start + 1
+            start += 1
             continue
-        out.append(mora)
-        romaji = _KANA_TO_ROMAJI.get(_kata_to_hira(mora))
-        if romaji and romaji[-1] in _VOWELS:
-            last_vowel = romaji[-1]
-        else:
-            last_vowel = None
-    return out
+        pair = text[start:start + 2]
+        kana = pair if pair in _ROMAJI_KEYS else char
+        end = start + len(kana)
+        labels = {"ゟ": ("よ", "り"), "ヿ": ("こ", "と")}.get(kana, (kana,))
+        keys = _ROMAJI_KEYS[kana].split()
+        unit = _KanaUnit(start, end, list(zip(labels, keys)))
+        units.append(unit)
+        if keys:
+            previous_unit = unit
+            previous_kana = labels[-1]
+        start = end
+    return units
 
 
-def _beam_nbest(module, local, scores, length: int, beam_width: int):
-    """N-best complete-cover edge paths over the scored candidate graph.
+def _kana_only(text: str) -> bool:
+    return bool(text) and all(is_kana(char) for char in text)
 
-    Mirrors the base runtime's ``decode_viterbi`` (allowed-edge filtering,
-    morphosyntactic penalties) but keeps the top *beam_width* hypotheses
-    per boundary position, yielding alternative segmentation/reading paths
-    for the candidate pool. Returns ``[(score, (edge_index, ...)), ...]``
-    best-first; empty when no complete path survives pruning.
-    """
-    allowed = module._allowed_edges(local, length)
-    values = [float(s) for s in scores]
-    by_start: list[list[int]] = [[] for _ in range(length + 1)]
-    for index in allowed:
-        edge = local[index]
-        if 0 <= edge.start < edge.end <= length:
-            by_start[edge.start].append(index)
 
-    beams: dict[int, list[tuple[float, tuple[int, ...]]]] = {0: [(0.0, ())]}
-    for position in range(length):
-        hypotheses = beams.pop(position, None)
-        if not hypotheses:
-            continue
-        hypotheses.sort(key=lambda item: -item[0])
-        for score, path in hypotheses[:beam_width]:
-            for index in by_start[position]:
-                edge = local[index]
-                penalty = 0.0
-                if path:
-                    penalty = module._morpho_penalty(local[path[-1]], edge)
-                beams.setdefault(edge.end, []).append(
-                    (score + values[index] + penalty, path + (index,)))
-    complete = beams.get(length, [])
-    complete.sort(key=lambda item: -item[0])
-    return complete[:beam_width]
+def _crosses_boundary(left: str, right: str) -> bool:
+    try:
+        return any(unit.start < len(left) < unit.end for unit in _kana_units(left + right))
+    except KeyError:
+        return False
+
+
+def _prepare_words(words: list[Word]) -> list[Word]:
+    prepared = []
+    for word in words:
+        if prepared:
+            previous = prepared[-1]
+            if (previous.end == word.start and _kana_only(previous.surface)
+                    and _kana_only(word.surface) and _crosses_boundary(previous.surface, word.surface)):
+                prepared[-1] = Word(previous.start, word.end, previous.surface + word.surface)
+                continue
+        prepared.append(word)
+    return prepared
 
 
 class JapaneseOnnxConverter(Converter):
-    """Claims kanji-bearing runs and reads them with ja_g2p_onnx."""
+    """Return fixed-word candidates with TiFA's kana labels for display."""
 
     def __init__(self, dict_path: str, model_dir: str | None = None):
-        self._kana = JapaneseKanaConverter(dict_path=dict_path, double_written_sokuon=False)
+        self._phonemes = load_pronunciation_dict(dict_path)
         self._model_dir = model_dir
 
     def find(self, text: str) -> tuple[int, int] | None:
-        match = _KANJI_RE.search(text)
-        if match is None:
-            return None
-        start = match.start()
-        end = start + 1
-        while end < len(text) and _is_claim_char(text[end]):
-            end += 1
-        return start, end
+        return find_run(text, lambda ch: _is_japanese_char(ch) or ch.isdecimal() or "ｦ" <= ch <= "ﾟ")
 
-    def _reading_paths(self, readings: list[str]) -> list[G2PReading]:
-        out: list[G2PReading] = []
-        seen: set = set()
-        for reading in readings:
-            expanded = "".join(_expand_long_vowel_moras(split_words(reading)))
-            path = kana_reading_to_path(self._kana, expanded)
-            if path is None:
+    def _reading_paths(self, spellings: list[str]) -> list[G2PReading]:
+        readings = []
+        seen = set()
+        for spelling in spellings:
+            try:
+                tokens = [token for unit in _kana_units(spelling) for token in unit.tokens]
+                alternatives = [self._phonemes[key] for _, key in tokens]
+            except KeyError:
                 continue
-            key = tuple((group.script, tuple(group.phonemes)) for group in path)
-            if key in seen:
+            paths = list(dict.fromkeys(tuple(tuple(phones) for phones in path)
+                                       for path in product(*alternatives)))
+            identity = tuple(key for _, key in tokens), tuple(paths)
+            if identity in seen:
                 continue
-            seen.add(key)
-            out.append(G2PReading(paths=[path]))
-        return out
+            seen.add(identity)
+            readings.append(G2PReading(paths=[
+                [G2PGroup(script=kana, phonemes=list(phones))
+                 for (kana, _), phones in zip(tokens, path)]
+                for path in paths
+            ]))
+            if len(readings) == _BEAM_SIZE:
+                break
+        return readings
 
     def convert(self, text: str) -> list[G2PWord]:
-        module = get_ja_onnx_runtime_module(self._model_dir)
+        if not text.strip():
+            return []
         runtime = get_ja_onnx_runtime(self._model_dir)
-        if module is None or runtime is None:
-            logger.warning("[JaG2P-ONNX] runtime unavailable; span dropped")
-            return []
-        try:
-            norm = module.normalize_surface(text)
-            edges = module.build_edges(norm, runtime.lexicon)
-        except Exception as e:
-            logger.warning(f"[JaG2P-ONNX] candidate graph failed for {text!r}: {e}; span dropped")
-            return []
+        if runtime is None:
+            raise G2PConversionError([text])
+        # Keep the original Japanese text and offsets. Vocal2Midi also accepts
+        # halfwidth kana and fullwidth decimal digits in mixed lyrics.
+        if any("ｦ" <= ch <= "ﾟ" or "０" <= ch <= "９" for ch in text):
+            text = normalize_surface(text)
+        words = _prepare_words(runtime.segment_words(text))
+        ranked, _ = runtime.score_words(text, words, beam_size=_BEAM_SIZE)
+        joined = []
+        for word, candidates in zip(words, ranked):
+            has_pron = _kana_only(word.pronunciation)
+            if _kana_only(word.surface):
+                spellings = [word.pronunciation, word.surface] if has_pron else [word.surface]
+            else:
+                spellings = [
+                    word.pronunciation if has_pron and hira(spelling) == hira(word.kana) else spelling
+                    for _, spelling in candidates if _kana_only(spelling)
+                ]
+            if not spellings:
+                raise G2PConversionError([word.surface])
+            if joined and joined[-1][0].end == word.start:
+                previous, preceding = joined[-1]
+                if any(_crosses_boundary(left, right) for left, right in product(preceding, spellings)):
+                    spellings = list(dict.fromkeys(left + right for left, right in product(preceding, spellings)))
+                    joined.pop()
+                    word = Word(previous.start, word.end, previous.surface + word.surface)
+            joined.append((word, spellings))
 
-        words: list[G2PWord] = []
-        for start, end in module.safe_windows(norm, edges):
-            local = module.local_edges(norm, edges, start, end)
-            local_text = norm[start:end]
-            try:
-                scores = runtime.score(local_text, local)
-            except Exception as e:
-                logger.warning(f"[JaG2P-ONNX] scoring failed for {local_text!r}: {e}; span dropped")
-                continue
-
-            try:
-                best_indices, _score = module.decode_viterbi(scores, local, end - start)
-            except ValueError:
-                best_indices = []
-            beam_paths = _beam_nbest(module, local, scores, end - start, BEAM_WIDTH)
-            if not best_indices and beam_paths:
-                best_indices = list(beam_paths[0][1])
-            if not best_indices:
-                continue
-
-            # Candidate pool per span from the exact best path plus the beam
-            # N-best: {span -> {reading -> edge score}}.
-            pool: dict[tuple[int, int], dict[str, float]] = {}
-
-            def _add(path) -> None:
-                prev_surface = None
-                for index in path:
-                    edge = local[index]
-                    reading = normalize_edge_reading(edge.surface, edge.reading, prev_surface=prev_surface)
-                    span_pool = pool.setdefault((edge.start, edge.end), {})
-                    span_pool[reading] = max(
-                        span_pool.get(reading, -math.inf), float(scores[index]))
-                    prev_surface = edge.surface
-
-            _add(best_indices)
-            for _path_score, path in beam_paths:
-                _add(path)
-
-            entries: list[tuple[str, list[G2PReading]]] = []
-            prev_surface = None
-            for index in best_indices:
-                edge = local[index]
-                best_reading = normalize_edge_reading(edge.surface, edge.reading, prev_surface=prev_surface)
-                prev_surface = edge.surface
-                span_pool = pool.get((edge.start, edge.end), {})
-                ranked = sorted(span_pool.items(), key=lambda item: -item[1])
-                ordered = [reading for reading, _score in ranked]
-                if best_reading in ordered:
-                    ordered.remove(best_reading)
-                ordered.insert(0, best_reading)
-                readings = self._reading_paths(ordered[:MAX_READING_CANDIDATES])
-                entries.append((edge.surface, readings))
-
-            words.extend(self._materialize(entries))
-        return words
-
-    def _materialize(self, entries: list[tuple[str, list[G2PReading]]]) -> list[G2PWord]:
-        """Attach vowel repeats to standalone ー spans and drop empty words."""
-        out: list[G2PWord] = []
-        previous: G2PWord | None = None
-        for surface, readings in entries:
-            if not readings and surface == "ー" and previous is not None:
-                vowel = _last_vowel_phoneme(previous)
-                if vowel:
-                    path = [G2PGroup(script=_VOWEL_KANA[vowel], phonemes=[vowel])]
-                    readings = [G2PReading(paths=[path])]
+        out = []
+        for word, spellings in joined:
+            readings = self._reading_paths(spellings)
             if not readings:
-                logger.debug(f"[JaG2P-ONNX] no readable candidate for {surface!r}; word dropped")
-                continue
-            word = G2PWord(text=surface, readings=readings)
-            out.append(word)
-            previous = word
+                raise G2PConversionError([word.surface])
+            sounded = [G2PReading(paths=[path for path in reading.paths if path]) for reading in readings]
+            sounded = [reading for reading in sounded if reading.paths]
+            if sounded:
+                out.append(G2PWord(word.surface, readings=sounded))
         return out
-
-
-def _last_vowel_phoneme(word: G2PWord) -> str | None:
-    """Final vowel phoneme of a word's top reading (for ー repeats)."""
-    for reading in word.readings:
-        for path in reading.paths:
-            if path and path[-1].phonemes:
-                phoneme = path[-1].phonemes[-1]
-                if phoneme in _VOWELS:
-                    return phoneme
-        break
-    return None
 
 
 @converter(id="japanese-onnx", language="ja")
 class RegisteredJapaneseOnnxConverter(JapaneseOnnxConverter):
-    """Registry-visible subclass so the factory can build it by id."""
+    """Register the local Kashi converter in TiFA."""

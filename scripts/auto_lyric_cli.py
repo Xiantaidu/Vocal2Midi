@@ -14,6 +14,7 @@ if str(ROOT_DIR) not in sys.path:
 # while the heavy pipeline modules stay lazy.
 from application.exceptions import CancellationError, Vocal2MidiError  # noqa: E402
 from inference.game.runtime_layout import is_stale_legacy_game_default  # noqa: E402
+from inference.ja_onnx_g2p import DEFAULT_MODEL_PATH  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,7 @@ FALLBACK_DEFAULTS = {
     "phoneme_asr_model": "models/romajiASR",
     "pinyin_asr_model": "models/pinyinASR",
     "rmvpe_model": "models/RMVPE",
-    "kashi_g2p_model": "models/kashi-g2p-onnx",
+    "kashi_g2p_model": DEFAULT_MODEL_PATH,
     "chinese_asr_engine": "qwen",
     "japanese_asr_engine": "romaji",
     "alignment_engine": "tifa",

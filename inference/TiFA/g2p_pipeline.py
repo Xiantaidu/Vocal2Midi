@@ -1,18 +1,14 @@
-"""Build the default TiFA G2P pipeline for Vocal2Midi (zh/ja/en).
-
-Mirrors the upstream configs/g2p.yaml converter chain without the pydantic
-config machinery of g2p.api: preprocessors (filter-punctuation,
-strip-whitespace, lowercase) then chinese-pinyin, japanese-mecab (optional),
-lstm (en), dictionary (zh), dictionary (ja), passthrough.
-"""
+"""Build Vocal2Midi's TiFA G2P pipeline for Mandarin, Cantonese, Japanese and English."""
 from __future__ import annotations
 
 import logging
+from importlib.util import find_spec
 from pathlib import Path
 
 import inference.TiFA.g2p.converters  # noqa: F401 - populates the registry
 import inference.TiFA.g2p.preprocessors  # noqa: F401
-from inference.ja_onnx_g2p import DEFAULT_MODEL_DIR as JA_G2P_MODEL_DIR
+from inference.ja_onnx_g2p import has_local_unidic, resolve_ja_model_dir
+from inference.kashi_g2p_ja.segmentation import UNIDIC_DIR
 from inference.TiFA.g2p.pipeline import G2PPipeline
 from inference.TiFA.g2p.registry import get_converter, get_preprocessor
 
@@ -36,12 +32,11 @@ def build_g2p_pipeline(
         converters.append(get_converter("yue-jyutping")(dict_path=str(jyutping_dict_path)))
 
     ja_engine = str(japanese_g2p_engine or "kashi-g2p-onnx").strip().lower()
-    kashi_path = Path(kashi_g2p_model_dir) if kashi_g2p_model_dir else JA_G2P_MODEL_DIR
+    kashi_path = resolve_ja_model_dir(kashi_g2p_model_dir)
+    has_mecab = has_local_unidic() and find_spec("fugashi") is not None
 
-    if ja_engine in {"kashi-g2p-onnx", "ja_g2p", "ja_g2p_onnx"} and (kashi_path / "model.onnx").is_file():
-        # Kanji-bearing runs go through the kashi-g2p-onnx model first: its
-        # transformer disambiguates polyphones in sentence context and its
-        # readings convert through the same DiffSinger Japanese dictionary.
+    if (ja_engine in {"kashi-g2p-onnx", "ja_g2p", "ja_g2p_onnx"}
+            and has_mecab and (kashi_path / "model.onnx").is_file()):
         import inference.TiFA.japanese_onnx  # noqa: F401 - populates the registry
 
         converters.append(get_converter("japanese-onnx")(
@@ -67,25 +62,18 @@ def build_g2p_pipeline(
             lexicon_path=str(lexicon_path),
             dict_path=str(dictionaries / "japanese_dict_full.txt"),
         ))
-    try:
-        mecab = get_converter("japanese-mecab")(
+    if has_mecab:
+        converters.append(get_converter("japanese-mecab")(
             dict_path=str(dictionaries / "japanese_dict_full.txt"),
             nbest=32,
             double_written_sokuon=False,
-        )
-        # fugashi/unidic are imported lazily on first use, so a construction
-        # probe is required to detect their absence.
-        mecab.convert("あ")
-        converters.append(mecab)
-    except Exception as e:
-        # fugashi/unidic are optional; the kana converter covers kana input
-        # and the Japanese dictionary below covers romaji.
-        logger.warning(f"Japanese MeCab converter unavailable, kanji input falls back to the dictionary: {e}")
-        kana = get_converter("japanese-kana")(
+            unidic_dir=str(UNIDIC_DIR),
+        ))
+    else:
+        converters.append(get_converter("japanese-kana")(
             dict_path=str(dictionaries / "japanese_dict_full.txt"),
             double_written_sokuon=False,
-        )
-        converters.append(kana)
+        ))
 
     lstm = get_converter("lstm")(
         dict_path=str(dictionaries / "ds_cmudict-07b.txt"),

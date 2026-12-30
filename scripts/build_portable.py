@@ -41,9 +41,20 @@ OPTIONAL_APP_FILES = [
 MODEL_SPECS: dict[str, tuple[str, str]] = {
     "game": ("models/GAME-1.0-medium-ggml", "dir"),
     "hfa": ("models/1218_hfa_model_new_dict", "dir"),
+    "kashi": ("models/kashi-g2p-onnx-v1.1.0", "dir"),
     "qwen": ("models/Qwen3-ASR-1.7B-dml", "dir"),
     "romaji": ("models/romajiASR", "dir"),
     "rmvpe": ("models/RMVPE/rmvpe.onnx", "file"),
+    "tifa": ("models/tifa-1.0-onnx", "dir"),
+    "unidic": ("models/unidic/2025.12", "dir"),
+}
+
+JAPANESE_ASSET_FILES = {
+    "kashi": ("model.onnx", "lexicon.txz", "LICENSE", "THIRD_PARTY_NOTICES.md",
+              "licenses/EDRDG-LICENSE.txt", "licenses/JmdictFurigana.LICENSE",
+              "licenses/yomogi_dictionary.LICENSE.md"),
+    "unidic": ("sys.dic", "unk.dic", "matrix.bin", "char.bin", "dicrc",
+               "README.md", "license/BSD", "license/COPYING"),
 }
 
 RUNTIME_EXCLUDE_NAMES = {
@@ -126,6 +137,10 @@ def ensure_exists(path: Path, label: str) -> None:
 def validate_model_source(model_name: str, source: Path) -> None:
     """Validate a model payload against the Windows portable target."""
     ensure_exists(source, f"Model asset '{source}'")
+    missing = [name for name in JAPANESE_ASSET_FILES.get(model_name, ())
+               if not (source / name).is_file()]
+    if missing:
+        raise FileNotFoundError(f"Incomplete {model_name} asset in {source}: {', '.join(missing)}")
     if model_name != "game":
         return
     executable = source / "game_ggml_cli.exe"

@@ -16,7 +16,7 @@ Third-party components, vendored code, bundled data, dictionaries, and other emb
 | TIFA | default forced alignment engine for Chinese, Japanese, English, and Cantonese | https://github.com/openvpi/TIFA |
 | RomajiASR | Japanese mora / romaji singing ASR used by the Japanese lyric path | https://github.com/Xiantaidu/RomajiASR |
 | PinyinASR | lightweight Chinese pinyin singing ASR used by the Chinese lyric path | https://github.com/Xiantaidu/PinyinASR |
-| kashi-g2p | Japanese G2P runtime and lattice beam search for forced alignment | https://github.com/Xiantaidu/kashi-g2p |
+| kashi-g2p | Japanese G2P model and pronunciation candidates for forced alignment | https://github.com/Xiantaidu/kashi-g2p |
 | HubertFA | phoneme-level forced alignment | https://github.com/wolfgitpr/HubertFA |
 | LyricFA | lyric matching and G2P-based lyric alignment helpers | https://github.com/wolfgitpr/LyricFA |
 | FunASR | broader ASR foundation referenced by the Qwen3-ASR integration path | https://github.com/modelscope/FunASR |
@@ -31,6 +31,17 @@ The desktop UI is built directly on PySide6 via the in-repository compatibility
 layer `gui/fluent_compat.py`. Its icon artwork is taken from Microsoft's Fluent
 UI System Icons, which is distributed under the **MIT License**. The icon files
 and their license text live in `gui/assets/icons/`.
+
+## Japanese dictionaries
+
+UniDic CWJ 2025.12 is developed by the National Institute for Japanese Language
+and Linguistics. The bundled copy uses the BSD license option and includes the
+upstream notices under `models/unidic/2025.12/license/`.
+
+The Kashi lexicon contains material from JMdict and KANJIDIC2, the property of
+the Electronic Dictionary Research and Development Group. Vocal2Midi uses that
+material under the [EDRDG license](https://www.edrdg.org/edrdg/licence.html).
+The full notices ship with the Kashi model and lexicon.
 
 ## Vendored components in this repository
 
