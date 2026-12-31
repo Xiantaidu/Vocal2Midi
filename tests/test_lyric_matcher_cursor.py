@@ -73,6 +73,105 @@ def test_repeated_exact_phrase_advances_with_cursor():
     assert (start2, end2) == (8, 11)
 
 
+def test_forward_jump_penalty_prevents_skipping_to_later_chorus():
+    """1-2 ASR errors in an early chorus must not jump +80 tokens to a later identical chorus."""
+    chorus_text = list("落叶散落在无人的街角")
+    chorus_pron = ["luo", "ye", "san", "luo", "zai", "wu", "ren", "de", "jie", "jiao"]
+    filler_text = list("风吹过山谷里星光闪烁不停歇") * 7  # 91 tokens
+    filler_pron = ["feng", "chui", "guo", "shan", "gu", "li", "xing", "guang", "shan", "shuo", "bu", "ting", "xie"] * 7
+
+    ref_text = chorus_text + filler_text + chorus_text
+    ref_pron = chorus_pron + filler_pron + chorus_pron
+    aligner = SequenceAligner()
+
+    # ASR misheard "街角" (jie jiao) as "节交" (jie xiao) on the FIRST chorus (hint_start=0).
+    noisy_chorus = ["luo", "ye", "san", "luo", "zai", "wu", "ren", "de", "jie", "xiao"]
+    matched_text, _, start, end, _ = aligner.find_best_match_and_return_lyrics(
+        noisy_chorus, ref_text, ref_pron, hint_start=0
+    )
+    assert (start, end) == (0, len(chorus_pron))
+    assert matched_text == " ".join(chorus_text)
+
+
+def test_asymmetric_semiglobal_preserves_noisy_tail_syllables():
+    """Noisy tail syllables should align to the reference tail instead of being silently deleted."""
+    ref_text = list("可是已来不及这告别措手不及")
+    ref_pron = ["ke", "shi", "yi", "lai", "bu", "ji", "zhe", "gao", "bie", "cuo", "shou", "bu", "ji"]
+    aligner = SequenceAligner()
+
+    # Last two syllables are slightly distorted ("bu ji" -> "bo qi")
+    asr_pron = ["ke", "shi", "yi", "lai", "bu", "ji", "zhe", "gao", "bie", "cuo", "shou", "bo", "qi"]
+    matched_text, _, start, end, _ = aligner.find_best_match_and_return_lyrics(
+        asr_pron, ref_text, ref_pron, hint_start=0
+    )
+    assert (start, end) == (0, len(ref_pron))
+    assert matched_text == " ".join(ref_text)
+
+
+def test_completely_unrelated_input_returns_no_match():
+    """Completely unrelated syllables must be rejected rather than returning a spurious span."""
+    ref_text = list("落叶散落在无人的街角")
+    ref_pron = ["luo", "ye", "san", "luo", "zai", "wu", "ren", "de", "jie", "jiao"]
+    aligner = SequenceAligner()
+
+    unrelated = ["keng", "pao", "miao", "zhu", "teng", "guai", "qiong", "beng"]
+    matched_text, matched_pron, start, end, reason = aligner.find_best_match_and_return_lyrics(
+        unrelated, ref_text, ref_pron, hint_start=0
+    )
+    assert matched_text == ""
+    assert matched_pron == ""
+    assert (start, end) == (-1, -1)
+    assert reason
+
+
+def test_long_input_with_extra_asr_words_still_aligns():
+    """Input longer than reference should still recover the full reference span."""
+    ref_text = list("我们曾相依")
+    ref_pron = ["wo", "men", "ceng", "xiang", "yi"]
+    aligner = SequenceAligner()
+
+    long_asr = ["ah", "wo", "men", "ceng", "xiang", "yi", "oh", "yeah"]
+    matched_text, _, start, end, _ = aligner.find_best_match_and_return_lyrics(
+        long_asr, ref_text, ref_pron, hint_start=0
+    )
+    assert (start, end) == (0, len(ref_pron))
+    assert matched_text == " ".join(ref_text)
+
+
+def test_short_unrelated_input_requires_exact_syllable_match():
+    """Short inputs (<= 4 syllables) without any exact syllable match must be rejected."""
+    ref_text = list("你问我爱你有多深我爱你有几分月亮代表我的心")
+    ref_pron = [
+        "ni", "wen", "wo", "ai", "ni", "you", "duo", "shen",
+        "wo", "ai", "ni", "you", "ji", "fen",
+        "yue", "liang", "dai", "biao", "wo", "de", "xin",
+    ]
+    aligner = SequenceAligner()
+
+    # "谢谢大家" has a close syllable ("da" ~ "dai") but zero exact matches.
+    unrelated_short = ["xie", "xie", "da", "jia"]
+    for hint in (None, 0, 10, 14):
+        matched_text, matched_pron, start, end, reason = aligner.find_best_match_and_return_lyrics(
+            unrelated_short, ref_text, ref_pron, hint_start=hint
+        )
+        assert matched_text == ""
+        assert matched_pron == ""
+        assert (start, end) == (-1, -1)
+        assert reason
+
+    # Even if a 4-syllable unrelated phrase collides on 1 exact homophone ("xie" in "那些"),
+    # hit rate 1/4 < 0.40 still rejects the spurious replacement.
+    homophone_ref_text = list("记得起那些不经意的夜深人静")
+    homophone_ref_pron = ["ji", "de", "qi", "na", "xie", "bu", "jing", "yi", "de", "ye", "shen", "ren", "jing"]
+    matched_text, matched_pron, start, end, reason = aligner.find_best_match_and_return_lyrics(
+        unrelated_short, homophone_ref_text, homophone_ref_pron, hint_start=0
+    )
+    assert matched_text == ""
+    assert matched_pron == ""
+    assert (start, end) == (-1, -1)
+    assert reason
+
+
 class _RecordingMatcher:
     """Minimal matcher wrapper exposing SequenceAligner and recording cursor hints."""
 
@@ -157,3 +256,35 @@ def test_romaji_asr_process_carries_cursor_across_chunks(tmp_path):
     assert matcher.spans == [(0, 7), (7, 16), (16, 23)]
     assert chars_dict["chunk_2"] == ["ki", "mi", "o", "ma", "tsu", "yo", "ru"]
     assert (tmp_path / "chunk_2.lab").read_text(encoding="utf-8") == "ki mi o ma tsu yo ru"
+
+
+def test_short_unrelated_chunk_preserves_asr_and_cursor_across_chunks(tmp_path):
+    from inference.API.lfa_api import process_asr_to_phonemes
+
+    ref_text = list("你问我爱你有多深") + list("月亮代表我的心")
+    ref_pron = [
+        "ni", "wen", "wo", "ai", "ni", "you", "duo", "shen",
+        "yue", "liang", "dai", "biao", "wo", "de", "xin",
+    ]
+    matcher = _RecordingMatcher(ref_text, ref_pron)
+    asr_results = [
+        {"phonemes": ["ni", "wen", "wo", "ai", "ni", "you", "duo", "shen"]},
+        # Unrelated short spoken interjection ("谢谢大家") must stay raw ASR and NOT move cursor.
+        {"phonemes": ["xie", "xie", "da", "jia"]},
+        {"phonemes": ["yue", "liang", "dai", "biao", "wo", "de", "xin"]},
+    ]
+
+    chars_dict, _ = process_asr_to_phonemes(
+        asr_results,
+        [0, 1, 2],
+        tmp_path,
+        language="zh-pinyin",
+        matcher=matcher,
+        lyric_output_mode="pinyin",
+        use_asr_phonemes=True,
+    )
+
+    assert matcher.hint_starts == [None, 8, 8]
+    assert matcher.spans == [(0, 8), (-1, -1), (8, 15)]
+    assert chars_dict["chunk_1"] == ["xie", "xie", "da", "jia"]
+    assert chars_dict["chunk_2"] == ["yue", "liang", "dai", "biao", "wo", "de", "xin"]
